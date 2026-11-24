@@ -45,3 +45,9 @@ probes/lowmem
 probes/vkinfo
 probes/libtest.so
 probes/ohaudio_beep
+probes/hd_audio_server
+
+# M3 binary libraries & patches
+artifacts/wine-ohos/*.so*
+artifacts/wine-ohos/*.patched
+artifacts/wine-ohos/*.sym
