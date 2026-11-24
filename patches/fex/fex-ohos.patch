@@ -1,0 +1,271 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d388da0..8d3f7be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -90,7 +90,7 @@ if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+   message(FATAL_ERROR "Unsupported pointer size ${CMAKE_SIZEOF_VOID_P}."
+     " FEX only supports 64-bit (8-byte pointer) systems."
+     " If you believe this is in error, file an issue.")
+-elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
++elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "OHOS"))
+   message(FATAL_ERROR "Unsupported system type ${CMAKE_SYSTEM_NAME}."
+     " FEX only supports Linux and Windows."
+     " If you believe this is in error, file an issue.")
+@@ -282,7 +282,7 @@ check_cxx_source_compiles(
+   return program_invocation_name == nullptr;
+   }"
+   HAS_PROGRAM_INVOCATION_NAME)
+-add_compile_definitions( "HAS_PROGRAM_INVOCATION_NAME=${HAS_PROGRAM_INVOCATION_NAME}")
++add_compile_definitions( "HAS_PROGRAM_INVOCATION_NAME=$<BOOL:${HAS_PROGRAM_INVOCATION_NAME}>")
+ 
+ if (ENABLE_VIXL_SIMULATOR)
+   # We can run the simulator on both x86-64 or AArch64 hosts
+diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
+index 5196223..b6cad58 100644
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -10,7 +10,9 @@
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/memory_resource.h>
+-#include <FEXHeaderUtils/Syscalls.h>
++#ifndef _WIN32
++#include <FEXHeaderUtils/Memory.h>
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -115,18 +117,25 @@ FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
+     57, 52, 48, 47, 42, 39, 36,
+   };
+ 
+-  for (auto Bits : TLBSizes) {
++#ifdef __OHOS__
++  // HarmonyOS can honor ordinary mmap hints even without MAP_FIXED_NOREPLACE.
++  constexpr int AddressFlags = 0;
++#else
++  constexpr int AddressFlags = MAP_FIXED_NOREPLACE;
++#endif
+ 
++  for (auto Bits : TLBSizes) {
+     // We can't actually determine VA size on ARM safely.
+     // Instead, try allocating the page at the top of the range.
+     // If this succeeds OR the page is reported as already existing,
+     // we know we're in valid VA space. Otherwise, we must go lower.
+     void* Addr = reinterpret_cast<void*>((1ULL << Bits) - FEXCore::Utils::FEX_PAGE_SIZE);
+-    void* Ptr = ::mmap(Addr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (Ptr != (void*)~0ULL) {
++    void* Ptr = ::mmap(Addr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_NONE, AddressFlags | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    const bool ValidAddress = Ptr == Addr || (Ptr == MAP_FAILED && errno == EEXIST);
++    if (Ptr != MAP_FAILED) {
+       ::munmap(Ptr, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+-    if (Ptr != (void*)~0ULL || errno == EEXIST) {
++    if (ValidAddress) {
+       HostVABits = Bits;
+       return Bits;
+     }
+@@ -332,7 +341,8 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
+   // Block remaining memory gaps
+   bool SupportsDontDump = true;
+   for (auto RegionIt = Regions.begin(); RegionIt != Regions.end(); ++RegionIt) {
+-    auto Alloc = ::mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
++    auto Alloc =
++      FHU::Memory::Mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+ 
+     if (SupportsDontDump) {
+       // Mark these regions as don't dump so that coredump doesn't try dumping large unmapped regions.
+diff --git a/FEXCore/Source/Utils/FileUtils.cpp b/FEXCore/Source/Utils/FileUtils.cpp
+index d3e62ca..63d42fd 100644
+--- a/FEXCore/Source/Utils/FileUtils.cpp
++++ b/FEXCore/Source/Utils/FileUtils.cpp
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: MIT
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/functional.h>
+ #include <FEXCore/fextl/string.h>
+@@ -58,7 +60,7 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
+   }
+ 
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = syscall(SYS_getdents64, dir_fd, dirent_buffer, dirent_size);
+ 
+     if (read == -1) {
+       if (errno == EINVAL) {
+@@ -151,7 +153,7 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
+   }
+ 
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = syscall(SYS_getdents64, dir_fd, dirent_buffer, dirent_size);
+ 
+     if (read == -1) {
+       if (errno == EINVAL) {
+diff --git a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+index 9616a6e..5982851 100644
+--- a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
++++ b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+@@ -96,10 +96,14 @@ public:
+     return Result == 0;
+   }
+ 
+-  // Asserts that the rwlock isn't exclusively owned by the calling thread.
++  // Asserts that the calling thread owns the write lock.
+   void check_lock_owned_by_self_as_write() {
++#ifndef __OHOS__
+     const auto Result = pthread_rwlock_wrlock(&Mutex);
+     LOGMAN_THROW_A_FMT(Result == EDEADLK, "User of rwlock must have already locked mutex as write!");
++#else
++    // OHOS musl can block on the diagnostic relock instead of returning EDEADLK.
++#endif
+   }
+ 
+   // Initialize the internal pthread object to its default initializer state.
+diff --git a/FEXCore/include/FEXCore/fextl/functional.h b/FEXCore/include/FEXCore/fextl/functional.h
+index 8e8ed65..07cdd31 100644
+--- a/FEXCore/include/FEXCore/fextl/functional.h
++++ b/FEXCore/include/FEXCore/fextl/functional.h
+@@ -52,9 +52,11 @@ public:
+ 
+       // Third, assign the result to std::function, ensuring it's indeed
+       // allocation-free by checking for nothrow-constructibility
++#if !defined(_LIBCPP_VERSION)
+       static_assert(noexcept(internal = std::move(wrapped_lambda)), "This implementation of std::function "
+                                                                     "does not support implementing "
+                                                                     "fextl::move_only_function");
++#endif
+       internal = std::move(wrapped_lambda);
+ 
+       // Finally, if a destructor must be called, generate a pointer to its destructor
+diff --git a/Source/Common/Linux/SBRKAllocations.cpp b/Source/Common/Linux/SBRKAllocations.cpp
+index ae366ee..3e5fb2f 100644
+--- a/Source/Common/Linux/SBRKAllocations.cpp
++++ b/Source/Common/Linux/SBRKAllocations.cpp
+@@ -17,6 +17,12 @@ namespace FEX::SBRKAllocations {
+ // glibc notices the sbrk failure and falls back to regular mmap based allocations when this occurs. Ensuring that memory can still be allocated.
+ void* DisableSBRKAllocations() {
+   void* INVALID_PTR = reinterpret_cast<void*>(~0ULL);
++#if defined(__OHOS__)
++  // HarmonyOS musl malloc is mmap-based (no sbrk heap), and the kernel lacks
++  // MAP_FIXED_NOREPLACE, so the glibc sbrk-fencing trick is both unneeded and impossible.
++  return INVALID_PTR;
++#endif
++
+   // Get the starting sbrk pointer.
+   void* StartingSBRK = sbrk(0);
+   if (StartingSBRK == INVALID_PTR) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 94bdd37..a4a1385 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -28,9 +28,20 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXHeaderUtils/Filesystem.h>
++#include <FEXHeaderUtils/Memory.h>
+ #include <Linux/Utils/ELFParser.h>
+ 
+ namespace FEX::HLE {
++static int HostProtectionForGuestMemory(int Prot) {
++#ifdef __OHOS__
++  // The JIT reads x86 instructions as data. Only the translated host code needs executable pages.
++  if (Prot & PROT_EXEC) {
++    return (Prot & ~PROT_EXEC) | PROT_READ;
++  }
++#endif
++  return Prot;
++}
++
+ static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThreadState& Thread, FEXCore::MappedCodeCacheFile& Code,
+                                                    uintptr_t FaultAddress) {
+   FEXCORE_PROFILE_SCOPED("Load code cache page");
+@@ -319,15 +330,16 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+     //       us to be more optimal by using GuardSignalDeferringSection instead
+     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+ 
++    const int HostProt = HostProtectionForGuestMemory(prot);
+     bool Map32Bit = !Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT);
+     if (Map32Bit) {
+-      Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, prot, flags, fd, offset);
++      Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, HostProt, flags, fd, offset);
+       if (FEX::HLE::HasSyscallError(Result)) {
+         return reinterpret_cast<void*>(Result);
+       }
+       LOGMAN_THROW_A_FMT(Is64Bit || (Result >> 32) == 0 || (Result >> 32) == 0xFFFFFFFF, "values must fit to 32 bits");
+     } else {
+-      Result = reinterpret_cast<uint64_t>(::mmap(reinterpret_cast<void*>(addr), length, prot, flags, fd, offset));
++      Result = reinterpret_cast<uint64_t>(FHU::Memory::Mmap(addr, length, HostProt, flags, fd, offset));
+       if (Result == ~0ULL) {
+         return reinterpret_cast<void*>(-errno);
+       }
+@@ -473,7 +485,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+ 
+   {
+     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+-    Result = ::mprotect(addr, len, prot);
++    Result = ::mprotect(addr, len, HostProtectionForGuestMemory(prot));
+     if (Result == -1) {
+       return -errno;
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h
+index 52ef4e6..1652039 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h
+@@ -1146,7 +1146,11 @@ struct FEX_ANNOTATE("fex-match") sigevent32 {
+     val.sigev_notify = sigev_notify;
+ 
+     if (sigev_notify == SIGEV_THREAD_ID) {
++#if defined(__OHOS__) || !defined(sigev_notify_thread_id)
++      // OHOS musl sigevent lacks sigev_notify_thread_id; proper support is a TODO.
++#else
+       val.sigev_notify_thread_id = _sigev_un._tid;
++#endif
+     } else if (sigev_notify == SIGEV_THREAD) {
+       val.sigev_notify_function = reinterpret_cast<void (*)(sigval)>(_sigev_un._sigev_thread._function);
+       val.sigev_notify_attributes = reinterpret_cast<pthread_attr_t*>(_sigev_un._sigev_thread._attribute);
+@@ -1160,7 +1164,11 @@ struct FEX_ANNOTATE("fex-match") sigevent32 {
+     sigev_notify = val.sigev_notify;
+ 
+     if (sigev_notify == SIGEV_THREAD_ID) {
++#if defined(__OHOS__)
++      // OHOS musl sigevent lacks sigev_notify_thread_id; proper support is a TODO.
++#else
+       _sigev_un._tid = val.sigev_notify_thread_id;
++#endif
+     } else if (sigev_notify == SIGEV_THREAD) {
+       _sigev_un._sigev_thread._function = static_cast<uint32_t>(reinterpret_cast<uint64_t>(val.sigev_notify_function));
+       _sigev_un._sigev_thread._attribute = static_cast<uint32_t>(reinterpret_cast<uint64_t>(val.sigev_notify_attributes));
+diff --git a/FEXHeaderUtils/FEXHeaderUtils/Memory.h b/FEXHeaderUtils/FEXHeaderUtils/Memory.h
+new file mode 100644
+index 0000000..0dff6d1
+--- /dev/null
++++ b/FEXHeaderUtils/FEXHeaderUtils/Memory.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <FEXHeaderUtils/Syscalls.h>
++
++#include <cerrno>
++#include <sys/mman.h>
++
++namespace FHU::Memory {
++inline void* Mmap(void* Address, size_t Length, int Prot, int Flags, int FD, off_t Offset) {
++  void* Result = ::mmap(Address, Length, Prot, Flags, FD, Offset);
++#ifdef __OHOS__
++  if ((Flags & MAP_FIXED_NOREPLACE) && Result == MAP_FAILED && errno == ENOSYS) {
++    // An address hint can reserve the exact range without replacing any mapping.
++    Result = ::mmap(Address, Length, Prot, Flags & ~(MAP_FIXED | MAP_FIXED_NOREPLACE), FD, Offset);
++    if (Result != MAP_FAILED && Result != Address) {
++      ::munmap(Result, Length);
++      errno = EEXIST;
++      return MAP_FAILED;
++    }
++  }
++#endif
++  return Result;
++}
++} // namespace FHU::Memory

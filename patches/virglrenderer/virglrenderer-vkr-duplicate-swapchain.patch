@@ -1,0 +1,54 @@
+From eb97d52328208d67bed270f72490136f72bea359 Mon Sep 17 00:00:00 2001
+From: sdutwsl <sdutwsl@gmail.com>
+Date: Tue, 24 Nov 2026 10:29:27 +0800
+Subject: [PATCH] fix(venus): prevent duplicate VK_KHR_swapchain in
+ vkCreateDevice
+
+---
+ src/venus/vkr_device.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index c9b2c67e..d99fd828 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -139,8 +139,16 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
+ #ifdef __OHOS__
+-   /* Internal WineHua SurfaceQueue presenter; never exposed as guest WSI. */
+-   ext_count += 1;
++   /* Internal WineHua SurfaceQueue presenter; avoid duplicate if guest enables it. */
++   bool guest_has_swapchain = false;
++   for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
++      if (!strcmp(args->pCreateInfo->ppEnabledExtensionNames[i], "VK_KHR_swapchain")) {
++         guest_has_swapchain = true;
++         break;
++      }
++   }
++   if (!guest_has_swapchain)
++      ext_count += 1;
+ #endif
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+@@ -166,7 +174,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
+ #ifdef __OHOS__
+-      exts[ext_count++] = "VK_KHR_swapchain";
++      if (!guest_has_swapchain)
++         exts[ext_count++] = "VK_KHR_swapchain";
+ #endif
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+@@ -185,6 +194,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+    if (args->ret != VK_SUCCESS) {
++      vkr_log("vkCreateDevice failed: %d", args->ret);
+       free(exts);
+       free(dev);
+       return;
+-- 
+2.56.0
+

@@ -1,0 +1,46 @@
+# IDE & build caches
+.hvigor/
+.cxx/
+oh_modules/
+node_modules/
+build/
+out/
+dist/
+*.obj
+*.o
+*.ppm
+*.sock
+*.log
+*.unsigned
+*.unsigned.*
+*.signed
+*.exe
+*.dll
+
+# Heavy toolchains & dependencies
+tools/llvm-mingw/
+tools/glslang/
+third_party/
+
+# Large prebuilt archives & rootfs
+*.tar.gz
+*.zip
+artifacts/wine-ohos/venus/
+artifacts/wine-ohos/virgl/
+artifacts/wine-ohos/dxvk/
+
+# Standalone prebuilt binaries
+artifacts/fex-ohos/FEX
+artifacts/fex-ohos/FEXServer
+artifacts/fex-ohos/fexhello
+artifacts/wine-ohos/hd_compositor
+artifacts/wine-ohos/hd_wayland_connect
+artifacts/wine-ohos/test_tcp
+artifacts/wine-ohos/vk_smoke
+artifacts/wine-ohos/linux_vk_test
+artifacts/wine-ohos/libvulkan.so*
+artifacts/wine-ohos/wine-tmpdir-probe.so
+probes/caps
+probes/lowmem
+probes/vkinfo
+probes/libtest.so

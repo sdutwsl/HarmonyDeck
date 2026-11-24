@@ -1,0 +1,46 @@
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index 21adbdba..c110e058 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -617,7 +617,7 @@ static bool vtest_server_wait_clients(void)
+    }
+ 
+    /* accept new clients when there is none or when multi_clients is set */
+-   if (server.socket >= 0 && (max_fd < 0 || server.multi_clients)) {
++   if (server.socket >= 0 && (list_is_empty(&server.active_clients) || server.multi_clients)) {
+       FD_SET(server.socket, &read_fds);
+       max_fd = MAX2(server.socket, max_fd);
+    }
+@@ -955,20 +955,24 @@ static int vtest_client_dispatch_commands(struct vtest_client *client)
+       return VTEST_CLIENT_ERROR_INPUT_READ;
+ 
+    if (!client->context) {
+-      /* The first command MUST be VCMD_CREATE_RENDERER */
+-      if (header[1] != VCMD_CREATE_RENDERER) {
+-         return VTEST_CLIENT_ERROR_CONTEXT_MISSING;
++      if (header[1] == VCMD_CREATE_RENDERER) {
++         ret = vtest_create_context(&client->input, client->out_fd,
++                                    header[0], &client->context);
++         if (ret < 0) {
++            return VTEST_CLIENT_ERROR_CONTEXT_FAILED;
++         }
++         printf("%s: client context created.\n", __func__);
++         vtest_poll_resource_busy_wait();
++         return 0;
+       }
+ 
++      /* Non-legacy clients (e.g. Venus) probe protocol or init context directly. */
+       ret = vtest_create_context(&client->input, client->out_fd,
+-                                 header[0], &client->context);
++                                 0, &client->context);
+       if (ret < 0) {
+          return VTEST_CLIENT_ERROR_CONTEXT_FAILED;
+       }
+-      printf("%s: client context created.\n", __func__);
+-      vtest_poll_resource_busy_wait();
+-
+-      return 0;
++      printf("%s: client context auto-created.\n", __func__);
+    }
+ 
+    vtest_poll_resource_busy_wait();

@@ -1,0 +1,6 @@
+{ "string": [
+  { "name": "module_desc", "value": "HarmonyDeck" },
+  { "name": "EntryAbility_desc", "value": "HarmonyDeck" },
+  { "name": "EntryAbility_label", "value": "HarmonyDeck" },
+  { "name": "reason_exec", "value": "Run the Windows compatibility runtime" }
+] }

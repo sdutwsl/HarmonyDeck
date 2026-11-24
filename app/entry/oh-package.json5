@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "HarmonyDeck entry module",
+  "main": "",
+  "author": "",
+  "license": "GPL-3.0",
+  "dependencies": {
+    "libharmonydeck.so": "file:./src/main/cpp/types/libharmonydeck"
+  }
+}

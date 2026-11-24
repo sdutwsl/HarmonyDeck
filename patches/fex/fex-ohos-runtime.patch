@@ -1,0 +1,259 @@
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+index 7172460..48e32d7 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -27,6 +27,7 @@ $end_info$
+ #include <FEXHeaderUtils/Syscalls.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <errno.h>
+ #include <cstring>
+ #include <linux/openat2.h>
+@@ -632,6 +633,109 @@ static bool ShouldSkipOpenInEmu(int flags) {
+   return false;
+ }
+ 
++#ifdef __OHOS__
++// OHOS supports openat. Resolve guest paths one component at a time to keep
++// absolute symlinks and parent traversal relative to the guest root directory.
++static int OpenInRootFS(int RootFD, const char* Path, int Flags, mode_t Mode) {
++  if (RootFD == AT_FDCWD) {
++    return ::openat(RootFD, Path, Flags, Mode);
++  }
++
++  fextl::vector<int> Directories {RootFD};
++  auto PopDirectory = [&]() {
++    ::close(Directories.back());
++    Directories.pop_back();
++  };
++
++  auto Open = [&]() -> int {
++    fextl::string Remaining {Path};
++    unsigned Symlinks = 0;
++    while (true) {
++      if (Remaining.size() >= PATH_MAX) {
++        errno = ENAMETOOLONG;
++        return -1;
++      }
++
++      auto Start = Remaining.find_first_not_of('/');
++      if (Start == fextl::string::npos) {
++        return ::openat(Directories.back(), ".", Flags, Mode);
++      }
++      auto End = Remaining.find('/', Start);
++      const bool Last = End == fextl::string::npos;
++      auto Component = Remaining.substr(Start, Last ? End : End - Start);
++      Remaining = Last ? fextl::string {} : Remaining.substr(End);
++
++      if (Component == "..") {
++        if (Directories.size() > 1) {
++          PopDirectory();
++        }
++        Component = ".";
++      }
++      if (Component == "." && !Last) {
++        continue;
++      }
++
++      const int Parent = Directories.back();
++      const int StepFlags = Last ? Flags : O_PATH | O_DIRECTORY | O_CLOEXEC;
++      int FD = ::openat(Parent, Component.c_str(), StepFlags | O_NOFOLLOW, Mode);
++      int OpenError = errno;
++      if (FD >= 0) {
++        if (!Last) {
++          Directories.push_back(FD);
++          continue;
++        }
++        if (!(Flags & O_PATH) || (Flags & O_NOFOLLOW)) {
++          return FD;
++        }
++        struct stat Stat {};
++        if (::fstat(FD, &Stat) == -1) {
++          const int StatError = errno;
++          ::close(FD);
++          errno = StatError;
++          return -1;
++        }
++        if (!S_ISLNK(Stat.st_mode)) {
++          return FD;
++        }
++        ::close(FD);
++        OpenError = ELOOP;
++      } else if ((Last && (Flags & O_NOFOLLOW)) || (OpenError != ELOOP && (Last || OpenError != ENOTDIR))) {
++        return -1;
++      }
++
++      std::array<char, PATH_MAX> Target;
++      const ssize_t Size = ::readlinkat(Parent, Component.c_str(), Target.data(), Target.size());
++      if (Size < 0) {
++        errno = OpenError;
++        return -1;
++      }
++      if (++Symlinks > 40) {
++        errno = ELOOP;
++        return -1;
++      }
++      if (static_cast<size_t>(Size) == Target.size()) {
++        errno = ENAMETOOLONG;
++        return -1;
++      }
++      if (Size && Target.front() == '/') {
++        while (Directories.size() > 1) {
++          PopDirectory();
++        }
++      }
++      Remaining.insert(0, Target.data(), Size);
++    }
++  };
++
++  const int FD = Open();
++  const int OpenError = errno;
++  while (Directories.size() > 1) {
++    PopDirectory();
++  }
++  errno = OpenError;
++  return FD;
++}
++#endif
++
+ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
+   char Tmp[PATH_MAX + 1];
+ 
+@@ -659,6 +763,9 @@ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
+ }
+ 
+ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
++#ifdef __OHOS__
++  return Openat(AT_FDCWD, pathname, flags, mode);
++#else
+   auto NewPath = GetSelf(pathname);
+   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+   int fd = -1;
+@@ -692,6 +799,7 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
+   }
+ 
+   return fd;
++#endif
+ }
+ 
+ uint64_t FileManager::Close(int fd) {
+@@ -921,6 +1029,9 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
+     FDPathTmpData TmpFilename;
+     auto Path = GetEmulatedFDPath(dirfs, SelfPath, false, TmpFilename);
+     if (Path.FD != -1) {
++#ifdef __OHOS__
++      fd = OpenInRootFS(Path.FD, Path.Path, flags, mode);
++#else
+       FEX::HLE::open_how how = {
+         .flags = (uint64_t)flags,
+         .mode = (flags & (O_CREAT | O_TMPFILE)) ? mode & 07777 : 0, // openat2() is stricter about this,
+@@ -932,6 +1043,7 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
+         // just punt and do the access without RESOLVE_IN_ROOT.
+         fd = ::syscall(SYSCALL_DEF(openat), Path.FD, Path.Path, flags, mode);
+       }
++#endif
+     }
+ 
+     // Open through RootFS failed (probably nonexistent), so open directly.
+@@ -948,6 +1060,10 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
+ }
+ 
+ uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_how* how, size_t usize) {
++#ifdef __OHOS__
++  errno = ENOSYS;
++  return -1;
++#else
+   auto NewPath = GetSelf(pathname);
+   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+ 
+@@ -981,6 +1097,7 @@ uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_ho
+   }
+ 
+   return fd;
++#endif
+ }
+ 
+ uint64_t FileManager::Statx(int dirfd, const char* pathname, int flags, uint32_t mask, struct statx* statxbuf) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index b4c7b24..9814cd1 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -50,16 +50,28 @@ __attribute__((naked)) static void sigrestore() {
+ 
+ constexpr static uint32_t X86_MINSIGSTKSZ = 2048;
+ 
++#ifdef __OHOS__
++// HongMeng can deliver synchronous signals with an empty uc_stack.
++static thread_local FEX::HLE::ThreadStateObject* SignalThreadState;
++#else
+ static FEX::HLE::ThreadStateObject* GetThreadFromAltStack(const stack_t& alt_stack) {
+   // The thread object lives just before the alt-stack begin.
+   FEX::HLE::ThreadStateObject* ThreadObject {};
+   memcpy(&ThreadObject, reinterpret_cast<void*>(reinterpret_cast<uint64_t>(alt_stack.ss_sp) - 8), sizeof(void*));
+   return ThreadObject;
+ }
++#endif
+ 
+ static void SignalHandlerThunk(int Signal, siginfo_t* Info, void* UContext) {
++#ifdef __OHOS__
++  auto ThreadObject = SignalThreadState;
++  if (!ThreadObject) {
++    _exit(128 + Signal);
++  }
++#else
+   ucontext_t* _context = (ucontext_t*)UContext;
+   auto ThreadObject = GetThreadFromAltStack(_context->uc_stack);
++#endif
+   FEXCORE_PROFILE_ACCUMULATION(ThreadObject->Thread, AccumulatedSignalTime);
+   ThreadObject->SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
+ }
+@@ -1025,6 +1037,9 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
+   FEXCore::Allocator::RegisterTLSData(Thread->Thread);
+ 
+   Thread->SignalInfo.Delegator = this;
++#ifdef __OHOS__
++  SignalThreadState = Thread;
++#endif
+ 
+   // Set up our signal alternative stack
+   // This is per thread rather than per signal
+@@ -1059,6 +1074,9 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
+ }
+ 
+ void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
++#ifdef __OHOS__
++  SignalThreadState = nullptr;
++#endif
+   FEXCore::Allocator::munmap(Thread->SignalInfo.AltStackPtr, SIGSTKSZ * 16);
+ 
+   Thread->SignalInfo.AltStackPtr = nullptr;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index a4a1385..5f5e311 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -23,6 +23,7 @@ $end_info$
+ #include "LinuxSyscalls/SignalDelegator.h"
+ 
+ #include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+@@ -317,6 +318,16 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+                                 int fd, off_t offset) {
+   LOGMAN_THROW_A_FMT(Is64Bit || (length >> 32) == 0, "values must fit to 32 bits");
+ 
++#ifdef __OHOS__
++  if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
++    const auto Address = reinterpret_cast<uintptr_t>(addr);
++    const auto AddressSpaceEnd = 1ULL << FEXCore::Allocator::GetHostVABits();
++    if (Address >= AddressSpaceEnd || length > AddressSpaceEnd - Address) {
++      return reinterpret_cast<void*>(-ENOMEM);
++    }
++  }
++#endif
++
+   uint64_t Result;
+   size_t Size = FEXCore::AlignUp(length, FEXCore::Utils::FEX_PAGE_SIZE);
+   std::optional<LateApplyExtendedVolatileMetadata> LateMetadata = std::nullopt;

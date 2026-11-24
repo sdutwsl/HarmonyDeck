@@ -1,0 +1,95 @@
+instance extensions (13):
+I/O warning : failed to load "/sys_prod/etc/graphics_game/config/igraphics_config_cust.xml": No such file or directory
+I/O warning : failed to load "/sys_prod/etc/graphics_game/config/igraphics_config_cust.xml": No such file or directory
+  VK_KHR_get_physical_device_properties2 v2
+  VK_KHR_external_semaphore_capabilities v1
+  VK_KHR_external_fence_capabilities v1
+  VK_KHR_external_memory_capabilities v1
+  VK_KHR_device_group_creation v1
+  VK_EXT_debug_report v10
+  VK_EXT_debug_utils v2
+  VK_KHR_portability_enumeration v1
+  VK_LUNARG_direct_driver_loading v1
+  VK_KHR_surface v25
+  VK_OHOS_surface v1
+  VK_EXT_swapchain_colorspace v4
+  VK_KHR_get_surface_capabilities2 v1
+instance version 1.3.275
+device Maleoon 916 api 1.2.275 driver 0x8016863d vendor 0x19e5 id 0x10011000 type 1
+  geometryShader=1 tessellation=1 textureCompressionBC=0 multiDrawIndirect=1 depthClamp=1 fillModeNonSolid=1 shaderFloat64=0 sparseBinding=1 robustBufferAccess=1 independentBlend=1 logicOp=0 dualSrcBlend=0 samplerAnisotropy=1 occlusionQueryPrecise=1 pipelineStatisticsQuery=0 shaderClipDistance=1 shaderCullDistance=1 imageCubeArray=1
+  maxImageDimension2D=8192 maxBoundDescriptorSets=6 maxPerStageDescriptorSamplers=500000 maxPushConstantsSize=256 maxColorAttachments=8
+  heap 0 size 31560 MB flags 1
+  heap 1 size 640 MB flags 1
+  device extensions (68):
+    VK_KHR_driver_properties v1
+    VK_KHR_draw_indirect_count v1
+    VK_EXT_sample_locations v1
+    VK_EXT_index_type_uint8 v1
+    VK_EXT_conditional_rendering v2
+    VK_EXT_depth_clip_enable v1
+    VK_KHR_16bit_storage v1
+    VK_KHR_8bit_storage v1
+    VK_KHR_image_format_list v1
+    VK_KHR_sampler_mirror_clamp_to_edge v3
+    VK_EXT_sampler_filter_minmax v2
+    VK_EXT_astc_decode_mode v1
+    VK_EXT_texture_compression_astc_hdr v1
+    VK_KHR_shader_float16_int8 v1
+    VK_KHR_shader_float_controls v4
+    VK_KHR_spirv_1_4 v1
+    VK_KHR_uniform_buffer_standard_layout v1
+    VK_KHR_shader_draw_parameters v1
+    VK_KHR_storage_buffer_storage_class v1
+    VK_KHR_relaxed_block_layout v1
+    VK_EXT_scalar_block_layout v1
+    VK_KHR_variable_pointers v1
+    VK_KHR_vulkan_memory_model v3
+    VK_KHR_maintenance1 v2
+    VK_KHR_maintenance2 v1
+    VK_KHR_maintenance3 v1
+    VK_EXT_descriptor_indexing v2
+    VK_EXT_inline_uniform_block v1
+    VK_KHR_imageless_framebuffer v1
+    VK_KHR_create_renderpass2 v1
+    VK_KHR_depth_stencil_resolve v1
+    VK_KHR_shader_clock v1
+    VK_KHR_descriptor_update_template v1
+    VK_KHR_sampler_ycbcr_conversion v14
+    VK_KHR_bind_memory2 v1
+    VK_KHR_get_memory_requirements2 v1
+    VK_EXT_shader_subgroup_ballot v1
+    VK_EXT_shader_subgroup_vote v1
+    VK_KHR_shader_subgroup_extended_types v1
+    VK_EXT_queue_family_foreign v1
+    VK_EXT_global_priority v2
+    VK_EXT_global_priority_query v1
+    VK_KHR_timeline_semaphore v2
+    VK_KHR_multiview v1
+    VK_KHR_synchronization2 v1
+    VK_EXT_host_query_reset v1
+    VK_EXT_separate_stencil_usage v1
+    VK_KHR_separate_depth_stencil_layouts v1
+    VK_KHR_fragment_shading_rate v2
+    VK_KHR_buffer_device_address v1
+    VK_HUAWEI_subpass_shading v3
+    VK_KHR_external_semaphore v1
+    VK_KHR_external_semaphore_fd v1
+    VK_KHR_external_fence v1
+    VK_KHR_external_fence_fd v1
+    VK_KHR_external_memory v1
+    VK_KHR_device_group v4
+    VK_KHR_dedicated_allocation v3
+    VK_HUAWEI_performance_query v1
+    VK_EXT_transform_feedback v1
+    VK_OHOS_external_memory v1
+    VK_KHR_external_memory_fd v1
+    VK_EXT_provoking_vertex v1
+    VK_EXT_primitive_topology_list_restart v1
+    VK_OHOS_native_buffer v1
+    VK_KHR_swapchain v70
+    VK_EXT_hdr_metadata v2
+    VK_KHR_incremental_present v2
+  BC1 optimal features 0x1d401
+  BC7 optimal features 0x0
+  D24S8 optimal features 0x1de01
+exit=0

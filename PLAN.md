@@ -1,0 +1,137 @@
+# HarmonyDeck 迁移计划（第二版 · 2026-11-23）
+
+> **目标**：把 DroidDeck 的核心能力带到原生鸿蒙 PC（华为 MateBook Pro HAD-W32，HarmonyOS API 24，麒麟 X90），支持 Steam 登录、浏览库和下载安装、Windows x86-64 游戏启动与退出、基础运行状态管理，以及画面、音频、键鼠和手柄。
+> **方向（用户定）**：**迁移 DroidDeck**，WineHua 作参考。
+> **当前进度**　M1、M2 及 M3 阶段 1（Direct3D 11 基础管线与 Wayland 渲染上屏）已全部跑通并通过真机验证。FEX 成功加载动态 RootFS 并执行 `elfhello`；Wine 9.0 经 `winewayland.drv` 连接真机原生 Wayland 合成器（`hd_compositor`），成功渲染 Win32 GUI 窗口程序（`pe_gui_hello.exe`）；DXVK（带 WineHua Maleoon 适配）+ Mesa Venus（通过 `VN_PERF` 解决 Fence 轮询死锁）+ Maleoon 916 Vulkan ICD 成功驱动 Direct3D 11 窗口化 SwapChain，`pe_d3d11_hello.exe` 连续渲染呈现 20 帧翡翠绿画面至 `hd_compositor`（`d3d11_rendered_frame.png`，像素 100% 吻合）。接下来推进 M3 阶段 2（3D 图元/着色器管线验证）与音频/HAP 集成。
+
+---
+
+## 一、结论摘要（一屏）
+
+- ✅ **设备/工具链/签名/构建/部署/日志** 全通，`tools/deploy.sh` 一键 构建→签名→安装→启动。
+- **HAP 内 JIT 的参考实现**　WineHua 记录了带 `ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY` 的应用中匿名可执行内存测试通过。HarmonyDeck 当前调试 profile 缺少该 ACL，探针测试失败。取得相应 profile 后需重新验证。
+- **FEX 真机翻译执行**　`FEX` 和 `FEXServer` 使用鸿蒙 musl，已从干净源码构建并通过 HiShell 域中的静态 x86-64 冒烟测试。FEXServer 的 socket 和锁文件使用 HiShell 应用私有目录。
+- ⛔ **proot 用不了**（ptrace 在 HAP 与 shell 域均被禁）——但 **FEX 不需要 proot**（自带 RootFS 重定向），所以不是问题。
+- ⚠️ **GPU 无 BC 纹理压缩**：DXVK/VKD3D 需 BCn 转码（已知可解）。
+- 🔧 **DroidDeck 的 glibc/容器运行时无法照搬**；运行时须借鉴 WineHua 机制（NCP broker、musl、代码页匿名化、内嵌 Wayland、OHAudio）。上层（启动器 UX + Steam 集成）迁移 DroidDeck。
+
+---
+
+## 二、已验证（实测证据）
+
+### 设备（HAD-W32）
+- HarmonyOS `OpenHarmony-6.1.1.135`，API 24，HongMeng Kernel 1.12.0，aarch64，deviceType `2in1`，4KB 页，12 核，~31GB RAM，`/data/storage/el2/base`（f2fs）剩 614GB。
+- GPU **Maleoon 916**，Vulkan 1.2，**无 BC 压缩**（BC7=0），`/dev/dri` 无、GPU 节点 `/dev/hvgr0`。
+- 访问：`ssh ohos@matebook -p 8022`（HiShell 应用域）、`hdc`（经 `~/apps/HW/eztest-harmony.env`）。
+
+### 执行模型（鸿蒙 XPM 代码完整性）
+| 能力 | HarmonyDeck 探针 HAP（现有调试 profile） | HiShell shell 域 |
+| --- | --- | --- |
+| 匿名 RWX / `mprotect` RW→RX | 失败（EINVAL）。WineHua 带 ACL 的 HAP 报告通过 | ✅ |
+| 探针投放的自签名 ELF 执行 / `dlopen` | 失败（分别为 EPERM / EINVAL） | 自签名 ELF 已执行 |
+| 文件映射 `PROT_EXEC` | ⛔ EACCES（需代码页匿名化） | ⛔ |
+| ptrace / proot | ⛔ | ⛔ |
+| `MAP_FIXED_NOREPLACE` | ⛔ 内核未实现 | ⛔ |
+
+### FEX 与 Wine 真机验证（`artifacts/fex-ohos/`、`artifacts/wine-ohos/`、`patches/fex/`）
+- **静态 ELF 翻译（M1）**：三次独立启动均由 FEX 自动拉起 FEXServer，`FEX ./fexhello` 输出 `FEX-OK: x86_64 translated on HarmonyOS` 并返回 `42`。补丁解决了 39 位 VA 探测、`MAP_FIXED_NOREPLACE` 替代实现及 musl 递归写锁。
+- **动态 ELF 与 RootFS 路径遍历（M2 阶段 1）**：FEX 通过组件逐级 openat（`OpenInRootFS`）解决客户机符号链接与绝对路径重定向，成功加载 glibc 加载器 `ld-linux-x86-64.so.2` 和 `libc.so.6`，运行动态 ELF `elfhello` 打印 `FEX-GLIBC-OK: x86_64 glibc on HarmonyOS` 并返回 `42`。
+- **Wine 64 位控制台执行（M2 阶段 1）**：Wine 9.0 在 HAD-W32 HiShell 域经 FEX 运行，成功生成 prefix 配置、启动 `wineserver` 并执行 x86-64 控制台程序 `pehello.exe`，输出 `FEX-WINE-OK: Windows x86_64 on HarmonyOS` 并返回 `42`。
+  - **TMPDIR free 崩溃规避**：Ubuntu Wine 补丁将 `secure_getenv("TMPDIR")` 指针直接 `free()` 导致崩溃，通过 `wine-tmpdir-probe.so` 拦截 `secure_getenv` 返回 `strdup` 解决。
+  - **39 位用户虚拟地址上限**：FEX `GuestMmap` 在请求地址越界（超出 `1ULL << GetHostVABits()`）时返回 `-ENOMEM`，促使 Wine 自动把 `address_space_limit` 限制在 39 位，无需重编译 Wine。
+  - **动态运行时补齐**：补齐 `libgcc_s.so.1`、`libm.so.6`、`libpthread.so.0`、`libdl.so.2`、`librt.so.1`。复现说明见 `artifacts/wine-ohos/README.md`。
+
+### Direct3D 11 与 DXVK 渲染上屏真机验证（`artifacts/wine-ohos/`）
+- **DXVK + Venus + Maleoon 916 管线跑通（M3 阶段 1）**：
+  - **组件架构**：FEX (arm64 musl) 翻译执行 x86_64 Wine 9.0 -> 载入 WineHua 版 DXVK 2.3 (`d3d11.dll`, `dxgi.dll`) -> 经 `winewayland.drv` 创建 Vulkan Wayland 表面 -> 调用 Mesa Venus (`libvulkan_virtio.so`) -> 通过 Unix Domain Socket (`vtest.sock`) 连通宿主 `virgl_test_server` -> 调度鸿蒙原生 Maleoon 916 Vulkan ICD (`/system/lib64/libvulkan.so`)。
+  - **Venus Guest 内存反馈死锁根治**：定位 Mesa Venus 默认开启异步共享内存 feedback buffer 导致 `vn_WaitForFences` 卡死在 `iter at 1024/2048`；经反编译分析确认控制位由 `VN_PERF`（而非 `VN_DEBUG`）解析。设置 `VN_PERF=no_fence_feedback,no_semaphore_feedback,no_async_queue_submit,no_cmd_batching` 强制启用同步轮询，彻底解决 Fence 等待死锁。
+  - **D3D11 窗口化 SwapChain 与呈现**：Win32 窗口化测试程序 `pe_d3d11_hello.exe` 成功创建设备与 SwapChain（FeatureLevel `0xb000`），识别 GPU 适配器为 `Virtio-GPU Venus (Maleoon 916)`（Vendor: `0x19e5`, Device: `0x10011000`）；连续呈现 20 帧清屏画面（清屏色翡翠绿 `RGBA = 0.0, 0.8, 0.2, 1.0`）；原生 Wayland 合成器 `hd_compositor` 稳定接收 22 个 Wayland SHM 缓冲帧，完美捕获导出 `artifacts/wine-ohos/d3d11_rendered_frame.png`（632x446），100% 像素（281,872 像素）颜色完全一致；进程干净退出。
+
+---
+
+## 三、架构
+
+```
+鸿蒙 HAP（ArkTS，签名 ACL 含 ALLOW_WRITABLE_CODE_MEMORY）
+ ├─ 启动器 UI / Steam 大屏（迁移自 DroidDeck 的交互与商店逻辑）
+ ├─ 进程内嵌 Wayland 合成器 + EGL→XComponent 上屏（参考 WineHua）
+ ├─ OHAudio host broker（参考 WineHua）
+ └─ NCP broker  ──OH_Ability_StartNativeChildProcess──▶ 原生子进程
+        └─ FEX（arm64，musl，静态 libc++）
+             └─ x86_64 Steam 客户端 + Proton + 游戏（全部客户机，FEX 翻译）
+                  └─ DXVK/VKD3D → winevulkan → Maleoon Vulkan（BCn 转码）
+```
+
+计划由 FEX 重定向客户机 RootFS，并翻译执行客户机 glibc。动态 ELF 加载、文件映射语义及 Steam 运行时需要单独验证。显示路径使用内嵌 Wayland 合成器。
+
+---
+
+## 四、组件映射：DroidDeck → HarmonyDeck
+
+| DroidDeck 组件 | 鸿蒙方案 | 状态 |
+| --- | --- | --- |
+| Android 启动器/UI（Kotlin ~1422 文件） | 重写为 ArkTS HAP（MVP 只迁 Steam/会话/运行时/输入子集） | 待做 |
+| proot Linux 容器 | 去掉（FEX 自带 RootFS 重定向） | 设计确定 |
+| FEX（x86→arm64） | **FEX 交叉编到鸿蒙 musl** | HiShell 域已通过静态 x86-64 执行测试 |
+| Valve ARM64 Proton + glibc Steam | **x86_64 Proton + x86_64 Steam（全客户机经 FEX）** | 待做（避开原生 glibc） |
+| 进程模型（fork/proot 子进程） | NCP `OH_Ability_StartNativeChildProcess` + broker 中继 | 待做（参考 WineHua） |
+| gamescope 合成器 | 进程内嵌 Wayland 合成器 + winewayland | 待做（参考 WineHua） |
+| 音频（PulseAudio sink） | OHAudio host broker | 待做（参考 WineHua） |
+| 图形（Turnip/Vulkan、DXVK/VKD3D） | 系统 Maleoon Vulkan；DXVK/VKD3D 经 Wine/Proton；BCn 转码 | 待做 |
+| 输入/手柄 | 鸿蒙输入事件 → winewayland 注入；手柄 | 待做 |
+| 其他商店（GOG/Epic/Xbox/EA…） | MVP 不做（任务书只要 Steam） | 搁置 |
+
+---
+
+## 五、里程碑（到验收标准）
+
+- [x] **M-1 FEX 构建与真机启动**　`FEX` 和 `FEXServer` 构建成功，FEX 在 HiShell 域跑到连接 FEXServer。
+- [ ] **M0 HAP 内 JIT 验证**　确认能否取得 ACL 含 `ALLOW_WRITABLE_CODE_MEMORY` 的调试 profile，并用 HarmonyDeck 探针验证匿名可执行内存。
+- [x] **M1 FEX 翻译执行**　HAD-W32 的 HiShell 域中，`FEX ./fexhello` 连续三次打印 `FEX-OK: x86_64 translated on HarmonyOS` 并返回 42。
+- [x] **M2 Wine/Proton 跑通**：
+  - [x] **控制台与动态链接**：动态 ELF（`elfhello`）通过；x86_64 Wine 9.0 经 FEX 运行控制台程序 `pehello.exe`，输出 `FEX-WINE-OK: Windows x86_64 on HarmonyOS` 并返回 42。
+  - [x] **GUI 与 Wayland 渲染**：原生 musl 独立 Wayland 合成器 `hd_compositor`（支持 xdg_shell、viewporter、pointer_constraints、relative_pointer）在 HAD-W32 运行；Wine 9.0 加载 `winewayland.drv` 连接合成器，渲染 Win32 窗口程序 `pe_gui_hello.exe`，首两帧 400x300 SHM 缓冲完美上屏并导出为 `frame-1.png`，窗口消息泵响应 `WM_PAINT`/`WM_DESTROY` 干净退出返回 42。
+- [ ] **M3 游戏图形与音频运行**：
+  - [x] **阶段 1：D3D11 基础管线与 SwapChain 渲染**：DXVK + Venus + Maleoon 916 + Wayland Presentation 跑通，`pe_d3d11_hello.exe` 成功渲染 20 帧清屏画面至 `hd_compositor`，像素抓图验证无误。
+  - [ ] **阶段 2：3D 图元与着色器管线（Triangle）**：顶点缓冲区、着色器编译与管线状态（PSO）绘制真机验证。
+  - [ ] **阶段 3：音频管线（OHAudio sink）**：Wine 音频驱动连接鸿蒙 OHAudio broker。
+  - [ ] **阶段 4：真实 3D 游戏验证**：至少一款 Windows x86-64 游戏（含 D3D，经 DXVK）显示画面、输出音频并响应键鼠和手柄。启动器可启动、退出游戏并显示基础运行状态。
+- [ ] **M4 Steam**：x86_64 Steam 登录、浏览库、下载安装、从库启动上述游戏。
+- [ ] **M5 交付**：源码、安装包、已验证功能与已知问题说明。
+
+---
+
+## 六、技术选型
+
+- **A 翻译器**　FEX 是 DroidDeck 使用的方案，本轮保留为验证主线。WineHua 的 box64 集成供参考。
+- **B Steam 形态（待定）**　优先验证 x86_64 Steam 和 Proton 整体经 FEX 执行。DroidDeck 的 ARM64 原生方案需要验证宿主侧 glibc 用户态和加载器适配。
+
+---
+
+## 七、风险与未知
+
+- FEX 运行时尚需验证动态 x86-64 ELF 与 RootFS、32 位客户机，以及 Wine/Proton 的多线程和信号行为。
+- 显示：无 DRM/gamescope，须自研/移植内嵌 Wayland 合成器（WineHua 证明可行，但是实打实的工作量）。
+- 性能：FEX 翻译 + 软件合成 + BCn 转码的综合开销，游戏实际帧率未知。
+- 上层：ArkTS 重写 DroidDeck 启动器 + Steam 集成是最大的新增工作量。
+
+---
+
+## 八、约束
+
+- 开发机与真机都**不修改系统设置、不用 sudo**；真实家目录/设备改动先征求同意。
+- 复用：`~/apps/HW` 的 SDK/签名材料、`distrobox ubuntu-harmony` 构建环境、nix-ohos 的 OHOS musl 交叉编译经验、WineHua（GPL-3.0）的机制参考。
+
+---
+
+## 九、仓库物料
+
+| 路径 | 内容 |
+| --- | --- |
+| `app/` | 探针 HAP（ArkTS + NAPI 原生探针）；`tools/deploy.sh` 一键部署 |
+| `probes/` | 独立 OHOS C 探针（caps/lowmem/vkinfo）+ `build.sh`（交叉编译+自签名） |
+| `tools/sign-hap.sh`、`tools/deploy.sh`、`tools/build-fex-ohos.sh` | 签名、部署、FEX 构建脚本 |
+| `patches/fex/fex-ohos.patch`、`patches/fex/fex-ohos-runtime.patch`、`patches/fex/ohos_compat.h` | FEX 鸿蒙构建与运行时补丁（含 39 位 VA 截断与 RootFS 遍历） |
+| `artifacts/fex-ohos/` | 编好的 `FEX`/`FEXServer`（aarch64 OHOS）、`fexhello`/`elfhello` 测试程序、spike README |
+| `artifacts/wine-ohos/` | `hd_compositor.c`（鸿蒙原生 Wayland 合成器）、`pe_gui_hello.c`（Win32 GUI 测试程序）、`test-m2-gui.sh`、`frame-1.png`（渲染帧抓图）、`pehello.exe`、`wine-tmpdir-probe.so`、完整复现文档 |
+| `third_party/DroidDeck`、`third_party/WineHua` | 迁移对象 + 参考实现 |
