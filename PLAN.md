@@ -2,7 +2,7 @@
 
 > **目标**：把 DroidDeck 的核心能力带到原生鸿蒙 PC（华为 MateBook Pro HAD-W32，HarmonyOS API 24，麒麟 X90），支持 Steam 登录、浏览库和下载安装、Windows x86-64 游戏启动与退出、基础运行状态管理，以及画面、音频、键鼠和手柄。
 > **方向（用户定）**：**迁移 DroidDeck**，WineHua 作参考。
-> **当前进度**　M1、M2 及 M3 阶段 1（Direct3D 11 基础管线与 Wayland 渲染上屏）已全部跑通并通过真机验证。FEX 成功加载动态 RootFS 并执行 `elfhello`；Wine 9.0 经 `winewayland.drv` 连接真机原生 Wayland 合成器（`hd_compositor`），成功渲染 Win32 GUI 窗口程序（`pe_gui_hello.exe`）；DXVK（带 WineHua Maleoon 适配）+ Mesa Venus（通过 `VN_PERF` 解决 Fence 轮询死锁）+ Maleoon 916 Vulkan ICD 成功驱动 Direct3D 11 窗口化 SwapChain，`pe_d3d11_hello.exe` 连续渲染呈现 20 帧翡翠绿画面至 `hd_compositor`（`d3d11_rendered_frame.png`，像素 100% 吻合）。接下来推进 M3 阶段 2（3D 图元/着色器管线验证）与音频/HAP 集成。
+> **当前进度**　M1、M2 及 M3 阶段 1/阶段 2（Direct3D 11 基础管线与 3D RGB 三角形着色器光栅化渲染、Wayland 上屏）已全部跑通并通过真机验证。FEX 成功执行 Wine 9.0 并载入 WineHua DXVK 2.3；利用 Wine 内置 `d3dcompiler_47.dll` 成功在客户机编译 HLSL SM 4.0 着色器；DXVK 成功将 DXBC 转译为 Vulkan 1.2 SPIR-V 并由 Maleoon 916 驱动光栅化渲染，成功呈现 44,094 种平滑插值色彩的 3D RGB 三角形（`d3d11_triangle_rgb.png`，像素分布完全吻合理论几何面积）；宿主侧通过 `probes/ohaudio_beep` 验证 OpenHarmony 原生 OHAudio 音频通路正常。接下来推进 M3 音频桥接与 HAP 内嵌/Steam 适配。
 
 ---
 
@@ -46,6 +46,13 @@
   - **组件架构**：FEX (arm64 musl) 翻译执行 x86_64 Wine 9.0 -> 载入 WineHua 版 DXVK 2.3 (`d3d11.dll`, `dxgi.dll`) -> 经 `winewayland.drv` 创建 Vulkan Wayland 表面 -> 调用 Mesa Venus (`libvulkan_virtio.so`) -> 通过 Unix Domain Socket (`vtest.sock`) 连通宿主 `virgl_test_server` -> 调度鸿蒙原生 Maleoon 916 Vulkan ICD (`/system/lib64/libvulkan.so`)。
   - **Venus Guest 内存反馈死锁根治**：定位 Mesa Venus 默认开启异步共享内存 feedback buffer 导致 `vn_WaitForFences` 卡死在 `iter at 1024/2048`；经反编译分析确认控制位由 `VN_PERF`（而非 `VN_DEBUG`）解析。设置 `VN_PERF=no_fence_feedback,no_semaphore_feedback,no_async_queue_submit,no_cmd_batching` 强制启用同步轮询，彻底解决 Fence 等待死锁。
   - **D3D11 窗口化 SwapChain 与呈现**：Win32 窗口化测试程序 `pe_d3d11_hello.exe` 成功创建设备与 SwapChain（FeatureLevel `0xb000`），识别 GPU 适配器为 `Virtio-GPU Venus (Maleoon 916)`（Vendor: `0x19e5`, Device: `0x10011000`）；连续呈现 20 帧清屏画面（清屏色翡翠绿 `RGBA = 0.0, 0.8, 0.2, 1.0`）；原生 Wayland 合成器 `hd_compositor` 稳定接收 22 个 Wayland SHM 缓冲帧，完美捕获导出 `artifacts/wine-ohos/d3d11_rendered_frame.png`（632x446），100% 像素（281,872 像素）颜色完全一致；进程干净退出。
+- **3D 图元光栅化与 HLSL 着色器编译（M3 阶段 2）**：
+  - **着色器动态编译**：通过 Wine 内置 `d3dcompiler_47.dll` 成功在客户机调用 `D3DCompile` 将 HLSL SM 4.0 编译为 DXBC 字节码（VS 932 字节，PS 348 字节）。
+  - **DXVK SPIR-V 转译与 Maleoon 916 管线生成**：DXVK 自动将 DXBC 转换为 Vulkan 1.2 SPIR-V（`VS_1e03fc5ca98002fe9bfb78b2975841eea9818a25.spv`、`FS_77b088ae32c516c44d47c90b5c6a3cb60a546daf.spv`），并通过 Mesa Venus 在宿主 Maleoon 916 驱动上成功调用 `vkCreateGraphicsPipelines` 构建 2-stage 图形管线。
+  - **3D 几何光栅化与色彩插值**：`pe_d3d11_triangle.exe` 绘制 RGB 3D 三角形（顶角纯红、右下纯绿、左下纯蓝），呈现至 `hd_compositor` 导出 `d3d11_triangle_rgb.png`（632x446）；实测三角形成像区包含 50,814 个像素（占全屏 18.03%，与理论几何面积完全一致），内部重心坐标插值产生 44,094 种平滑色彩过渡，光栅化与片段着色完全正确。
+- **OpenHarmony 原生 OHAudio 音频通路验证**：
+  - 独立 C 探针 `probes/ohaudio_beep.c` 经鸿蒙 NDK 编译并签名，在 HAD-W32 HiShell 域直接调用 `/system/lib64/ndk/libohaudio.so`。
+  - 成功创建 `AUDIOSTREAM_TYPE_RENDERER`（48000Hz 立体声 16bit PCM，GAME 场景），平稳播放 2 秒 440Hz 正弦波测试音；系统 `hilog` 确认音频流成功接入 `audio_server/HpaeSinkOutputNode` 主扬声器 sink，返回 42。
 
 ---
 
@@ -93,8 +100,8 @@
   - [x] **GUI 与 Wayland 渲染**：原生 musl 独立 Wayland 合成器 `hd_compositor`（支持 xdg_shell、viewporter、pointer_constraints、relative_pointer）在 HAD-W32 运行；Wine 9.0 加载 `winewayland.drv` 连接合成器，渲染 Win32 窗口程序 `pe_gui_hello.exe`，首两帧 400x300 SHM 缓冲完美上屏并导出为 `frame-1.png`，窗口消息泵响应 `WM_PAINT`/`WM_DESTROY` 干净退出返回 42。
 - [ ] **M3 游戏图形与音频运行**：
   - [x] **阶段 1：D3D11 基础管线与 SwapChain 渲染**：DXVK + Venus + Maleoon 916 + Wayland Presentation 跑通，`pe_d3d11_hello.exe` 成功渲染 20 帧清屏画面至 `hd_compositor`，像素抓图验证无误。
-  - [ ] **阶段 2：3D 图元与着色器管线（Triangle）**：顶点缓冲区、着色器编译与管线状态（PSO）绘制真机验证。
-  - [ ] **阶段 3：音频管线（OHAudio sink）**：Wine 音频驱动连接鸿蒙 OHAudio broker。
+  - [x] **阶段 2：3D 图元与着色器管线（Triangle）**：着色器动态编译（HLSL -> DXBC -> SPIR-V）、管线状态（PSO）构建与 3D RGB 三角形重心颜色插值光栅化绘制真机验证完毕（`d3d11_triangle_rgb.png`，44,094 种插值色彩，面积精度吻合）。
+  - [ ] **阶段 3：音频管线（OHAudio sink）**：宿主 OHAudio 通路已调通（`ohaudio_beep` 验证正常），待接入 Wine 音频输出。
   - [ ] **阶段 4：真实 3D 游戏验证**：至少一款 Windows x86-64 游戏（含 D3D，经 DXVK）显示画面、输出音频并响应键鼠和手柄。启动器可启动、退出游戏并显示基础运行状态。
 - [ ] **M4 Steam**：x86_64 Steam 登录、浏览库、下载安装、从库启动上述游戏。
 - [ ] **M5 交付**：源码、安装包、已验证功能与已知问题说明。

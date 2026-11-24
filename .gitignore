@@ -44,3 +44,4 @@ probes/caps
 probes/lowmem
 probes/vkinfo
 probes/libtest.so
+probes/ohaudio_beep
