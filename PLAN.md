@@ -2,7 +2,7 @@
 
 > **目标**：把 DroidDeck 的核心能力带到原生鸿蒙 PC（华为 MateBook Pro HAD-W32，HarmonyOS API 24，麒麟 X90），支持 Steam 登录、浏览库和下载安装、Windows x86-64 游戏启动与退出、基础运行状态管理，以及画面、音频、键鼠和手柄。
 > **方向（用户定）**：**迁移 DroidDeck**，WineHua 作参考。
-> **当前进度**　M1、M2 及 M3 全部 4 个阶段（D3D11 基础管线与呈现、3D 着色器与图元光栅化、Wine WASAPI 至原生 OHAudio 桥接、交互式 3D 立方体综合应用）已全部跑通并通过真机验证。FEX (arm64 musl) 翻译执行 x86_64 Wine 9.0 并载入 DXVK 2.3，在 Maleoon 916 上成功光栅化呈现动态旋转的 3D 六面彩色立方体；通过 ALSA shim 与 UDS 桥接至 OpenHarmony 原生 `hd_audio_server`（调用 OHAudio `OH_AudioRenderer`）输出 48kHz 立体声音频；支持键盘（WASD/方向键旋转、空格键和弦音效推进）与鼠标点击拖拽交互；综合测试脚本 `test-m3-stage4.sh` 全流程自动化验证通过（返回码 42，抓图 `d3d11_cube_frame.png` 像素几何与三色桶指标完全吻合）。下一步推进 M4（Steam 与 HAP 运行时集成）。
+> **当前进度**　M1、M2 及 M3 全部 4 个阶段（D3D11 基础管线与呈现、3D 着色器与图元光栅化、Wine WASAPI 至原生 OHAudio 桥接、交互式 3D 立方体综合应用）已全部跑通并通过真机验证。FEX (arm64 musl) 翻译执行 x86_64 Wine 9.0 并载入 DXVK 2.3，在 Maleoon 916 上成功光栅化呈现动态旋转的 3D 六面彩色立方体；通过 ALSA shim 与 UDS 桥接至 OpenHarmony 原生 `hd_audio_server`（调用 OHAudio `OH_AudioRenderer`）输出 48kHz 立体声音频；支持键盘（WASD/方向键旋转、空格键和弦音效推进）与鼠标点击拖拽交互；综合测试脚本 `test-m3-stage4.sh` 全流程自动化验证通过（返回码 42，抓图 `d3d11_cube_frame.png` 像素几何与三色桶指标完全吻合）。下一步推进 M4（原生 ARM64 Steam 与 Proton 运行时集成）。
 
 ---
 
@@ -13,7 +13,7 @@
 - **FEX 真机翻译执行**　`FEX` 和 `FEXServer` 使用鸿蒙 musl，已从干净源码构建并通过 HiShell 域中的静态 x86-64 冒烟测试。FEXServer 的 socket 和锁文件使用 HiShell 应用私有目录。
 - ⛔ **proot 用不了**（ptrace 在 HAP 与 shell 域均被禁）——但 **FEX 不需要 proot**（自带 RootFS 重定向），所以不是问题。
 - ⚠️ **GPU 无 BC 纹理压缩**：DXVK/VKD3D 需 BCn 转码（已知可解）。
-- 🔧 **DroidDeck 的 glibc/容器运行时无法照搬**；运行时须借鉴 WineHua 机制（NCP broker、musl、代码页匿名化、内嵌 Wayland、OHAudio）。上层（启动器 UX + Steam 集成）迁移 DroidDeck。
+- 🔧 **DroidDeck 的运行时适配**：Steam 客户端本体采用 Valve 官方原生 ARM64 Linux Steam（`steamrtarm64/steam` + `steamwebhelper`），通过轻量 ARM64 glibc sysroot 在麒麟 X90 原生执行（避免仿真开销，保证 UI 与下载性能）；启动 Windows 游戏时通过 Steam Compatibility Tool 触发 FEX + Wine 9.0 + DXVK 翻译执行；系统级集成借鉴 WineHua 机制（NCP broker、musl 原生服务、代码页匿名化、内嵌 Wayland、OHAudio）。上层（启动器 UX + Steam 会话）迁移 DroidDeck。
 
 ---
 
@@ -72,12 +72,15 @@
  ├─ 进程内嵌 Wayland 合成器 + EGL→XComponent 上屏（参考 WineHua）
  ├─ OHAudio host broker（参考 WineHua）
  └─ NCP broker  ──OH_Ability_StartNativeChildProcess──▶ 原生子进程
+        ├─ Steam 客户端（原生 ARM64 Linux glibc，steamrtarm64/steam + steamwebhelper）
+        │    ├─ 大屏 UI / 商店 / 下载解包（原生 aarch64 执行，无模拟损耗）
+        │    └─ [启动游戏] ──▶ compatibilitytools.d/droiddeck-proton-arm64
         └─ FEX（arm64，musl，静态 libc++）
-             └─ x86_64 Steam 客户端 + Proton + 游戏（全部客户机，FEX 翻译）
-                  └─ DXVK/VKD3D → winevulkan → Maleoon Vulkan（BCn 转码）
+             └─ x86_64 Proton/Wine + 游戏（FEX 翻译执行）
+                  └─ DXVK/VKD3D → Venus/virgl → Maleoon Vulkan（BCn 转码）
 ```
 
-计划由 FEX 重定向客户机 RootFS，并翻译执行客户机 glibc。动态 ELF 加载、文件映射语义及 Steam 运行时需要单独验证。显示路径使用内嵌 Wayland 合成器。
+Steam 客户端本体直接采用 Valve 官方原生 ARM64 构建，通过轻量 ARM64 glibc sysroot 运行在麒麟 X90 上，UI 与下载全原生无性能折损；Windows 游戏启动时通过 Proton 兼容层调用 FEX 翻译执行 x86_64 Wine + 游戏。显示路径使用内嵌 Wayland 合成器，音频使用 OHAudio。保留 x86-64 Steam 仅作为 VAC 反作弊游戏的备选兜底。
 
 ---
 
@@ -86,14 +89,14 @@
 | DroidDeck 组件 | 鸿蒙方案 | 状态 |
 | --- | --- | --- |
 | Android 启动器/UI（Kotlin ~1422 文件） | 重写为 ArkTS HAP（MVP 只迁 Steam/会话/运行时/输入子集） | 待做 |
-| proot Linux 容器 | 去掉（FEX 自带 RootFS 重定向） | 设计确定 |
-| FEX（x86→arm64） | **FEX 交叉编到鸿蒙 musl** | HiShell 域已通过静态 x86-64 执行测试 |
-| Valve ARM64 Proton + glibc Steam | **x86_64 Proton + x86_64 Steam（全客户机经 FEX）** | 待做（避开原生 glibc） |
+| proot Linux 容器 | 去掉（ARM64 glibc sysroot 独立放置；FEX 自带 RootFS 重定向） | 设计确定 |
+| FEX（x86→arm64） | **FEX 交叉编到鸿蒙 musl** | HiShell 域已通过静态/动态 x86-64 执行测试 |
+| Valve ARM64 Proton + glibc Steam | **原生 ARM64 Steam (glibc sysroot) + FEX Proton (x86_64 游戏兼容)** | 待做（采用 DroidDeck 原版架构，x86-64 Steam 仅作 VAC 兜底） |
 | 进程模型（fork/proot 子进程） | NCP `OH_Ability_StartNativeChildProcess` + broker 中继 | 待做（参考 WineHua） |
-| gamescope 合成器 | 进程内嵌 Wayland 合成器 + winewayland | 待做（参考 WineHua） |
-| 音频（PulseAudio sink） | OHAudio host broker | 待做（参考 WineHua） |
-| 图形（Turnip/Vulkan、DXVK/VKD3D） | 系统 Maleoon Vulkan；DXVK/VKD3D 经 Wine/Proton；BCn 转码 | 待做 |
-| 输入/手柄 | 鸿蒙输入事件 → winewayland 注入；手柄 | 待做 |
+| gamescope 合成器 | 进程内嵌 Wayland 合成器 + winewayland | 基础实现已跑通（hd_compositor） |
+| 音频（PulseAudio sink） | OHAudio host broker / hd_audio_server | 基础实现已跑通（M3 阶段 3/4 验证通过） |
+| 图形（Turnip/Vulkan、DXVK/VKD3D） | 系统 Maleoon Vulkan；DXVK/VKD3D 经 Wine/Proton；BCn 转码 | 基础实现已跑通（M3 阶段 1/2/4 验证通过） |
+| 输入/手柄 | 鸿蒙输入事件 → winewayland 注入；手柄 | 基础实现已跑通（M3 阶段 4 验证通过） |
 | 其他商店（GOG/Epic/Xbox/EA…） | MVP 不做（任务书只要 Steam） | 搁置 |
 
 ---
@@ -111,7 +114,7 @@
   - [x] **阶段 2：3D 图元与着色器管线（Triangle）**：着色器动态编译（HLSL -> DXBC -> SPIR-V）、管线状态（PSO）构建与 3D RGB 三角形重心颜色插值光栅化绘制真机验证完毕（`d3d11_triangle_rgb.png`，44,094 种插值色彩，面积精度吻合）。
   - [x] **阶段 3：音频管线（OHAudio sink）**：Wine WASAPI COM 经 ALSA shim (`libasound.so.2`) 和 UNIX socket 连通 OpenHarmony 原生 `hd_audio_server`，写入底层硬件扬声器，返回码 42。
   - [x] **阶段 4：真实 3D 游戏/应用验证**：`pe_d3d11_audio_cube.exe` 综合运行 D3D11 3D 六面彩色立方体着色与旋转、WASAPI 实时和弦音频合成及键盘鼠标交互事件响应，经 `hd_compositor` 捕获呈现画面（`d3d11_cube_frame.png`），进程干净返回 42。
-- [ ] **M4 Steam**：x86_64 Steam 登录、浏览库、下载安装、从库启动上述游戏。
+- [ ] **M4 Steam**：原生 ARM64 Steam（`steamrtarm64/steam`）在 MateBook Pro 上跑通、Wayland 大屏渲染、登录与浏览库，配置 Proton 兼容层通过 FEX 启动游戏。
 - [ ] **M5 交付**：源码、安装包、已验证功能与已知问题说明。
 
 ---
@@ -119,7 +122,7 @@
 ## 六、技术选型
 
 - **A 翻译器**　FEX 是 DroidDeck 使用的方案，本轮保留为验证主线。WineHua 的 box64 集成供参考。
-- **B Steam 形态（待定）**　优先验证 x86_64 Steam 和 Proton 整体经 FEX 执行。DroidDeck 的 ARM64 原生方案需要验证宿主侧 glibc 用户态和加载器适配。
+- **B Steam 形态**　采用 DroidDeck 原版原生 ARM64 Steam（`steamrtarm64/steam` + `steamwebhelper`），配合轻量 ARM64 glibc sysroot 运行客户端本体（保证 UI 交互、CEF 渲染及下载解压的原生性能）；游戏启动时通过 Steam Compatibility Tool 调用 FEX 翻译执行 x86_64 Proton/Wine。保留 x86-64 Steam 仅作为 VAC 反作弊游戏的备选兜底。
 
 ---
 
