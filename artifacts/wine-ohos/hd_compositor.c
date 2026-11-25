@@ -65,6 +65,7 @@ struct hd_server {
     struct wl_resource *active_surface;
     int active_w;
     int active_h;
+    int has_toplevel;
     struct wl_resource *pointers[MAX_SEAT_RES];
     int pointer_count;
     struct wl_resource *keyboards[MAX_SEAT_RES];
@@ -83,6 +84,7 @@ struct hd_surface {
     struct wl_resource *current_buffer;
     struct wl_list frame_callbacks;
     struct hd_xdg_surface *xdg_surface;
+    int is_cursor;
 };
 
 struct hd_frame_cb {
@@ -203,10 +205,11 @@ static void ensure_pointer_focus(void) {
             }
         }
     }
-    g_server.ptr_focus_surface = target;
+    g_server.ptr_focus_surface = NULL;
     if (target) {
         struct wl_client *new_c = wl_resource_get_client(target);
         uint32_t serial = ++g_server.serial;
+        int sent = 0;
         for (int i = 0; i < g_server.pointer_count; i++) {
             if (wl_resource_get_client(g_server.pointers[i]) == new_c) {
                 wl_pointer_send_enter(g_server.pointers[i], serial, target,
@@ -214,8 +217,10 @@ static void ensure_pointer_focus(void) {
                                       wl_fixed_from_double(g_server.ptr_y));
                 if (wl_resource_get_version(g_server.pointers[i]) >= WL_POINTER_FRAME_SINCE_VERSION)
                     wl_pointer_send_frame(g_server.pointers[i]);
+                sent++;
             }
         }
+        if (sent > 0) g_server.ptr_focus_surface = target;
     }
 }
 
@@ -233,7 +238,7 @@ static void send_modifiers_to_focus(void) {
 
 static void ensure_keyboard_focus(void) {
     struct wl_resource *target = g_server.active_surface;
-    if (g_server.kbd_focus_surface == target) return;
+    if (g_server.kbd_focus_surface == target && target != NULL) return;
 
     if (g_server.kbd_focus_surface) {
         struct wl_client *old_c = wl_resource_get_client(g_server.kbd_focus_surface);
@@ -244,19 +249,24 @@ static void ensure_keyboard_focus(void) {
             }
         }
     }
-    g_server.kbd_focus_surface = target;
+    g_server.kbd_focus_surface = NULL;
     if (target) {
         struct wl_client *new_c = wl_resource_get_client(target);
         uint32_t serial = ++g_server.serial;
         struct wl_array keys;
         wl_array_init(&keys);
+        int sent = 0;
         for (int i = 0; i < g_server.keyboard_count; i++) {
             if (wl_resource_get_client(g_server.keyboards[i]) == new_c) {
                 wl_keyboard_send_enter(g_server.keyboards[i], serial, target, &keys);
+                sent++;
             }
         }
         wl_array_release(&keys);
-        send_modifiers_to_focus();
+        if (sent > 0) {
+            g_server.kbd_focus_surface = target;
+            send_modifiers_to_focus();
+        }
     }
 }
 
@@ -288,6 +298,8 @@ static void dispatch_input_event(const struct hd_input_event *ev) {
         uint32_t serial = ++g_server.serial;
         uint32_t btn = (uint32_t)ev->a;
         uint32_t state = ev->b ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
+        fprintf(stderr, "HD_COMPOSITOR_INPUT: BTN 0x%x state=%u at (%.1f,%.1f)\n",
+                btn, state, g_server.ptr_x, g_server.ptr_y);
         for (int i = 0; i < g_server.pointer_count; i++) {
             if (wl_resource_get_client(g_server.pointers[i]) == c) {
                 wl_pointer_send_button(g_server.pointers[i], serial, ts, btn, state);
@@ -311,6 +323,8 @@ static void dispatch_input_event(const struct hd_input_event *ev) {
         uint32_t key = (uint32_t)ev->a;
         uint32_t state = ev->b ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
         uint32_t serial = ++g_server.serial;
+        fprintf(stderr, "HD_COMPOSITOR_INPUT: KEY evdev=%u state=%u kbd_focus=%p\n",
+                key, state, (void *)g_server.kbd_focus_surface);
         for (int i = 0; i < g_server.keyboard_count; i++) {
             if (wl_resource_get_client(g_server.keyboards[i]) == c) {
                 wl_keyboard_send_key(g_server.keyboards[i], serial, ts, key, state);
@@ -531,6 +545,23 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
             int stride = wl_shm_buffer_get_stride(shm);
             uint32_t format = wl_shm_buffer_get_format(shm);
             const uint8_t *pixels = wl_shm_buffer_get_data(shm);
+
+            int is_toplevel = (surface->xdg_surface != NULL && surface->xdg_surface->toplevel != NULL);
+            if (surface->is_cursor ||
+                (g_server.has_toplevel && !is_toplevel) ||
+                (!is_toplevel && width <= 128 && height <= 128)) {
+                /* Cursor / auxiliary non-toplevel surface: release buffer & frame callbacks only,
+                   never overwrite active_surface or push to fullscreen XComponent! */
+                wl_buffer_send_release(surface->current_buffer);
+                struct hd_frame_cb *cb, *tmp;
+                wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
+                    wl_callback_send_done(cb->resource, now_ms());
+                    wl_resource_destroy(cb->resource);
+                    free(cb);
+                }
+                wl_list_init(&surface->frame_callbacks);
+                return;
+            }
 
             wl_shm_buffer_begin_access(shm);
 
@@ -806,6 +837,7 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     toplevel->resource = wl_resource_create(client, &xdg_toplevel_interface, wl_resource_get_version(resource), id);
     wl_resource_set_implementation(toplevel->resource, &xdg_toplevel_implementation, toplevel, xdg_toplevel_resource_destroy);
     xdg_surface->toplevel = toplevel;
+    g_server.has_toplevel = 1;
 
     struct wl_array states;
     wl_array_init(&states);
@@ -910,7 +942,11 @@ static void output_bind(struct wl_client *client, void *data, uint32_t version, 
 /* === wl_seat callbacks === */
 static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r, uint32_t serial,
                                struct wl_resource *surface, int32_t hotspot_x, int32_t hotspot_y) {
-    (void)c; (void)r; (void)serial; (void)surface; (void)hotspot_x; (void)hotspot_y;
+    (void)c; (void)r; (void)serial; (void)hotspot_x; (void)hotspot_y;
+    if (surface) {
+        struct hd_surface *s = wl_resource_get_user_data(surface);
+        if (s) s->is_cursor = 1;
+    }
 }
 static void pointer_release(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
 static const struct wl_pointer_interface pointer_implementation = {
@@ -932,6 +968,10 @@ static void seat_get_pointer(struct wl_client *client, struct wl_resource *resou
     wl_resource_set_implementation(res, &pointer_implementation, NULL, pointer_resource_destroy);
     if (g_server.pointer_count < MAX_SEAT_RES) {
         g_server.pointers[g_server.pointer_count++] = res;
+    }
+    if (g_server.active_surface && wl_resource_get_client(g_server.active_surface) == client) {
+        g_server.ptr_focus_surface = NULL;
+        ensure_pointer_focus();
     }
 }
 
@@ -991,6 +1031,10 @@ static void seat_get_keyboard(struct wl_client *client, struct wl_resource *reso
     }
     if (ver >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION) {
         wl_keyboard_send_repeat_info(res, 35, 350);
+    }
+    if (g_server.active_surface && wl_resource_get_client(g_server.active_surface) == client) {
+        g_server.kbd_focus_surface = NULL;
+        ensure_keyboard_focus();
     }
 }
 

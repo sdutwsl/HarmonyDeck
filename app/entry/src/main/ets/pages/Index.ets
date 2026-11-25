@@ -234,6 +234,14 @@ struct Index {
     }, 500);
   }
 
+  onPageShow(): void {
+    try {
+      focusControl.requestFocus('hd_root');
+    } catch (_e) {
+      // ignore
+    }
+  }
+
   aboutToDisappear(): void {
     this.releasePressedKeys();
     if (this.statsTimer >= 0) {
@@ -312,6 +320,9 @@ struct Index {
           if (horiz !== 0) {
             native.sendInputEvent(HD_IN_POINTER_AXIS, 1, Math.round(horiz * 100));
           }
+        })
+        .onKeyEvent((event: KeyEvent) => {
+          this.handleKeyEvent(event);
         })
 
       Stack({ alignContent: Alignment.TopStart }) {
