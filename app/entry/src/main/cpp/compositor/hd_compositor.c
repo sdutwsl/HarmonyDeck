@@ -43,16 +43,17 @@ struct hd_server {
     struct wl_event_loop *loop;
     pthread_t thread;
     pthread_t tcp_thread;
+    pthread_t input_thread;
     bool running;
 
     int abs_fd;
     int tcp_listen_fd;
+    int input_listen_fd;
     struct wl_event_source *abs_source;
 
     pthread_mutex_t window_mutex;
     pthread_mutex_t input_mutex;
     int input_fd;
-    time_t last_input_retry;
     OHNativeWindow *window;
     int buf_w;
     int buf_h;
@@ -98,9 +99,10 @@ static struct hd_server g_server = {
     .loop = NULL,
     .running = false,
     .abs_fd = -1,
+    .tcp_listen_fd = -1,
+    .input_listen_fd = -1,
     .abs_source = NULL,
     .input_fd = -1,
-    .last_input_retry = 0,
     .window = NULL,
     .buf_w = 0,
     .buf_h = 0,
@@ -821,6 +823,8 @@ static void *tcp_receiver_thread_func(void *arg) {
         }
         LOGI("tcp_receiver: client connected from %{public}s:%{public}d",
              inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port));
+        int nodelay = 1;
+        setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         g_server.client_count++;
 
         while (g_server.running) {
@@ -919,6 +923,57 @@ client_done:
     return NULL;
 }
 
+/* === TCP Input Server (listens on 127.0.0.1:8346; standalone hd_compositor connects in) === */
+static void *input_server_thread_func(void *arg) {
+    (void)arg;
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        LOGE("input_server socket failed: %{public}s", strerror(errno));
+        return NULL;
+    }
+    int opt = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = inet_addr("127.0.0.1");
+    sin.sin_port = htons(8346);
+
+    if (bind(listen_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0 || listen(listen_fd, 4) < 0) {
+        LOGE("input_server bind/listen 8346 failed: %{public}s", strerror(errno));
+        close(listen_fd);
+        return NULL;
+    }
+    g_server.input_listen_fd = listen_fd;
+    LOGI("input_server listening on 127.0.0.1:8346");
+
+    while (g_server.running) {
+        struct sockaddr_in caddr;
+        socklen_t clen = sizeof(caddr);
+        int cfd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
+        if (cfd < 0) {
+            if (!g_server.running) break;
+            continue;
+        }
+        int nodelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        LOGI("input_server: compositor connected from %{public}s:%{public}d (fd=%{public}d)",
+             inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port), cfd);
+
+        pthread_mutex_lock(&g_server.input_mutex);
+        if (g_server.input_fd >= 0) {
+            close(g_server.input_fd);
+        }
+        g_server.input_fd = cfd;
+        pthread_mutex_unlock(&g_server.input_mutex);
+    }
+
+    close(listen_fd);
+    g_server.input_listen_fd = -1;
+    return NULL;
+}
+
 /* === Compositor Background Thread === */
 static void *compositor_thread_func(void *arg) {
     (void)arg;
@@ -939,7 +994,6 @@ int hd_compositor_start(const char *files_dir, const char *socket_name, const ch
     pthread_mutex_init(&g_server.window_mutex, NULL);
     pthread_mutex_init(&g_server.input_mutex, NULL);
     g_server.input_fd = -1;
-    g_server.last_input_retry = 0;
 
     g_server.display = wl_display_create();
     if (!g_server.display) {
@@ -1011,6 +1065,7 @@ int hd_compositor_start(const char *files_dir, const char *socket_name, const ch
     }
 
     pthread_create(&g_server.tcp_thread, NULL, tcp_receiver_thread_func, NULL);
+    pthread_create(&g_server.input_thread, NULL, input_server_thread_func, NULL);
 
     LOGI("hd_compositor started successfully");
     return 0;
@@ -1031,7 +1086,13 @@ void hd_compositor_stop(void) {
         close(g_server.tcp_listen_fd);
         g_server.tcp_listen_fd = -1;
     }
+    if (g_server.input_listen_fd >= 0) {
+        shutdown(g_server.input_listen_fd, SHUT_RDWR);
+        close(g_server.input_listen_fd);
+        g_server.input_listen_fd = -1;
+    }
     pthread_join(g_server.tcp_thread, NULL);
+    pthread_join(g_server.input_thread, NULL);
 
     pthread_join(g_server.thread, NULL);
 
@@ -1097,33 +1158,10 @@ void hd_compositor_send_input(uint32_t type, int32_t a, int32_t b) {
     };
 
     pthread_mutex_lock(&g_server.input_mutex);
-    if (g_server.input_fd < 0) {
-        time_t now = time(NULL);
-        if (now - g_server.last_input_retry >= 1) {
-            g_server.last_input_retry = now;
-            int fd = socket(AF_INET, SOCK_STREAM, 0);
-            if (fd >= 0) {
-                int nodelay = 1;
-                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-                struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
-                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                struct sockaddr_in sin;
-                memset(&sin, 0, sizeof(sin));
-                sin.sin_family = AF_INET;
-                sin.sin_addr.s_addr = inet_addr("127.0.0.1");
-                sin.sin_port = htons(8346);
-                if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
-                    g_server.input_fd = fd;
-                    LOGI("input_bridge connected to 127.0.0.1:8346");
-                } else {
-                    close(fd);
-                }
-            }
-        }
-    }
     if (g_server.input_fd >= 0) {
-        ssize_t n = send(g_server.input_fd, &pkt, sizeof(pkt), MSG_NOSIGNAL);
-        if (n != (ssize_t)sizeof(pkt)) {
+        ssize_t n = send(g_server.input_fd, &pkt, sizeof(pkt), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            LOGW("input_server: send failed (%{public}s), closing client", strerror(errno));
             close(g_server.input_fd);
             g_server.input_fd = -1;
         }

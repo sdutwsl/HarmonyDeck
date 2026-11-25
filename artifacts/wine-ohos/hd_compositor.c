@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <wayland-server.h>
 #include "xdg-shell-server-protocol.h"
@@ -47,10 +48,13 @@ struct hd_server {
     int tcp_sink_port;
     time_t last_tcp_retry;
     int input_port;
+    char input_sink_host[64];
+    int input_sink_port;
     int input_listen_fd;
     int input_client_fd;
     struct wl_event_source *input_listen_src;
     struct wl_event_source *input_client_src;
+    struct wl_event_source *input_retry_timer;
     uint8_t input_buf[sizeof(struct hd_input_event)];
     size_t input_buf_len;
     int max_frames;
@@ -108,6 +112,8 @@ static struct hd_server g_server = {
     .tcp_sink_port = 0,
     .last_tcp_retry = 0,
     .input_port = 0,
+    .input_sink_host = "",
+    .input_sink_port = 0,
     .input_listen_fd = -1,
     .input_client_fd = -1,
     .max_frames = 1,
@@ -172,6 +178,8 @@ static void ensure_tcp_sink(void) {
     sin.sin_addr.s_addr = inet_addr(g_server.tcp_sink_host);
     sin.sin_port = htons((uint16_t)g_server.tcp_sink_port);
     if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        int nodelay = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         g_server.tcp_fd = s;
         fprintf(stderr, "HD_COMPOSITOR: Connected to TCP sink %s:%d\n",
                 g_server.tcp_sink_host, g_server.tcp_sink_port);
@@ -381,6 +389,42 @@ static int on_input_accept(int fd, uint32_t mask, void *data) {
     g_server.input_client_src = wl_event_loop_add_fd(g_server.loop, cfd, WL_EVENT_READABLE,
                                                      on_input_client_readable, NULL);
     fprintf(stderr, "HD_COMPOSITOR: Input client connected (fd=%d)\n", cfd);
+    return 0;
+}
+
+static void try_connect_input_sink(void) {
+    if (g_server.input_client_fd >= 0 || g_server.input_sink_port <= 0) return;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return;
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = inet_addr(g_server.input_sink_host);
+    sin.sin_port = htons((uint16_t)g_server.input_sink_port);
+    if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        int nodelay = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int flags = fcntl(s, F_GETFL, 0);
+        if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
+        g_server.input_client_fd = s;
+        g_server.input_buf_len = 0;
+        g_server.input_client_src = wl_event_loop_add_fd(g_server.loop, s, WL_EVENT_READABLE,
+                                                         on_input_client_readable, NULL);
+        fprintf(stderr, "HD_COMPOSITOR: Connected to HAP input server %s:%d (fd=%d)\n",
+                g_server.input_sink_host, g_server.input_sink_port, s);
+    } else {
+        close(s);
+    }
+}
+
+static int on_input_retry_timer(void *data) {
+    (void)data;
+    try_connect_input_sink();
+    if (g_server.input_retry_timer) {
+        wl_event_source_timer_update(g_server.input_retry_timer, 1000);
+    }
     return 0;
 }
 
@@ -1097,6 +1141,19 @@ int main(int argc, char **argv) {
             g_server.timeout_sec = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--input-port") && i + 1 < argc) {
             g_server.input_port = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--input-sink") && i + 1 < argc) {
+            const char *sink = argv[++i];
+            snprintf(g_server.input_sink_host, sizeof(g_server.input_sink_host), "127.0.0.1");
+            g_server.input_sink_port = 8346;
+            const char *colon = strchr(sink, ':');
+            if (colon) {
+                size_t hlen = (size_t)(colon - sink);
+                if (hlen < sizeof(g_server.input_sink_host)) {
+                    memcpy(g_server.input_sink_host, sink, hlen);
+                    g_server.input_sink_host[hlen] = '\0';
+                }
+                g_server.input_sink_port = atoi(colon + 1);
+            }
         } else if (!strcmp(argv[i], "--tcp-sink") && i + 1 < argc) {
             const char *sink = argv[++i];
             snprintf(g_server.tcp_sink_host, sizeof(g_server.tcp_sink_host), "127.0.0.1");
@@ -1147,6 +1204,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "HD_COMPOSITOR_WARN: Input TCP bind(%d) failed: %s\n", g_server.input_port, strerror(errno));
                 close(lfd);
             }
+        }
+    }
+
+    if (g_server.input_sink_port > 0) {
+        try_connect_input_sink();
+        g_server.input_retry_timer = wl_event_loop_add_timer(g_server.loop, on_input_retry_timer, NULL);
+        if (g_server.input_retry_timer) {
+            wl_event_source_timer_update(g_server.input_retry_timer, 1000);
         }
     }
 

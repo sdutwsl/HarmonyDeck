@@ -6,10 +6,12 @@ import native, { CompositorStats } from 'libharmonydeck.so';
 const DOMAIN = 0x0000;
 const HD_IN_POINTER_MOVE = 1;
 const HD_IN_POINTER_BUTTON = 2;
+const HD_IN_POINTER_AXIS = 3;
 const HD_IN_KEY = 4;
 const BTN_LEFT = 0x110;
 const BTN_RIGHT = 0x111;
 const BTN_MIDDLE = 0x112;
+const EVDEV_KEY_ENTER = 28;
 
 function ohosKeyToLinuxEvdev(code: number): number {
   switch (code) {
@@ -97,6 +99,7 @@ function ohosKeyToLinuxEvdev(code: number): number {
     case 2099: return 68;  // F10
     case 2100: return 87;  // F11
     case 2101: return 88;  // F12
+    case 2119: return 28;  // NUMPAD_ENTER
     default: return 0;
   }
 }
@@ -134,23 +137,61 @@ struct Index {
   @State stats: CompositorStats = {
     running: false,
     frameCount: 0,
-    lastWidth: 0,
-    lastHeight: 0,
+    lastWidth: 1920,
+    lastHeight: 1080,
     clientCount: 0,
     socketPath: '',
     abstractName: '',
   };
   controller: DeckXComponentController = new DeckXComponentController();
   private statsTimer: number = -1;
-  private xcWidth: number = 1280;
-  private xcHeight: number = 720;
+  private xcWidth: number = 1920;
+  private xcHeight: number = 1080;
+  private mouseLeftActive: boolean = false;
+  private pressedKeys: Set<number> = new Set<number>();
+  private lastEnterDownTs: number = 0;
 
   private sendNormPointerMove(x: number, y: number): void {
-    const w = this.xcWidth > 0 ? this.xcWidth : 1280;
-    const h = this.xcHeight > 0 ? this.xcHeight : 720;
+    const w = this.xcWidth > 0 ? this.xcWidth : 1920;
+    const h = this.xcHeight > 0 ? this.xcHeight : 1080;
     const nx = Math.max(0, Math.min(10000, Math.round((x / w) * 10000)));
     const ny = Math.max(0, Math.min(10000, Math.round((y / h) * 10000)));
     native.sendInputEvent(HD_IN_POINTER_MOVE, nx, ny);
+  }
+
+  private handleKeyEvent(event: KeyEvent): void {
+    const evdev = ohosKeyToLinuxEvdev(event.keyCode);
+    if (evdev <= 0) return;
+    event.stopPropagation();
+    const pressed = event.type === KeyType.Down;
+    if (pressed) {
+      this.pressedKeys.add(evdev);
+    } else {
+      this.pressedKeys.delete(evdev);
+    }
+    if (evdev === EVDEV_KEY_ENTER) {
+      if (pressed) {
+        this.lastEnterDownTs = Date.now();
+      } else if (Date.now() - this.lastEnterDownTs > 500) {
+        native.sendInputEvent(HD_IN_KEY, EVDEV_KEY_ENTER, 1);
+      }
+    }
+    native.sendInputEvent(HD_IN_KEY, evdev, pressed ? 1 : 0);
+  }
+
+  private releasePressedKeys(): void {
+    if (this.pressedKeys.size === 0) return;
+    this.pressedKeys.forEach((code: number) => {
+      native.sendInputEvent(HD_IN_KEY, code, 0);
+    });
+    this.pressedKeys.clear();
+  }
+
+  private getAspect(): number {
+    if (this.stats.lastWidth > 0 && this.stats.lastHeight > 0) {
+      return this.stats.lastWidth / this.stats.lastHeight;
+    }
+    return 16 / 9;
   }
 
   aboutToAppear(): void {
@@ -194,6 +235,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.releasePressedKeys();
     if (this.statsTimer >= 0) {
       clearInterval(this.statsTimer);
       this.statsTimer = -1;
@@ -206,16 +248,15 @@ struct Index {
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopStart }) {
+    Stack({ alignContent: Alignment.Center }) {
       XComponent({
         id: 'harmonydeck_xc',
         type: XComponentType.SURFACE,
         controller: this.controller,
       })
         .width('100%')
-        .height('100%')
-        .focusable(true)
-        .defaultFocus(true)
+        .aspectRatio(this.getAspect())
+        .constraintSize({ maxWidth: '100%', maxHeight: '100%' })
         .onAreaChange((_oldArea: Area, newArea: Area) => {
           const w = Number(newArea.width);
           const h = Number(newArea.height);
@@ -231,102 +272,135 @@ struct Index {
             btn = BTN_MIDDLE;
           }
           if (event.action === MouseAction.Press) {
+            if (event.button === MouseButton.Left) {
+              this.mouseLeftActive = true;
+            }
+            try {
+              focusControl.requestFocus('hd_root');
+            } catch (_e) {
+              // ignore
+            }
             native.sendInputEvent(HD_IN_POINTER_BUTTON, btn, 1);
           } else if (event.action === MouseAction.Release) {
+            this.mouseLeftActive = false;
             native.sendInputEvent(HD_IN_POINTER_BUTTON, btn, 0);
           }
         })
         .onTouch((event: TouchEvent) => {
+          if (this.mouseLeftActive) return;
           if (event.touches.length === 0) return;
           const t = event.touches[0];
           this.sendNormPointerMove(t.x, t.y);
           if (event.type === TouchType.Down) {
+            try {
+              focusControl.requestFocus('hd_root');
+            } catch (_e) {
+              // ignore
+            }
             native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 1);
           } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
             native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 0);
           }
         })
-        .onKeyEvent((event: KeyEvent) => {
-          const evdev = ohosKeyToLinuxEvdev(event.keyCode);
-          if (evdev > 0) {
-            const state = event.type === KeyType.Down ? 1 : 0;
-            native.sendInputEvent(HD_IN_KEY, evdev, state);
-            event.stopPropagation();
+        .onAxisEvent((event?: AxisEvent) => {
+          if (!event) return;
+          const vert = event.getVerticalAxisValue();
+          const horiz = event.getHorizontalAxisValue();
+          if (vert !== 0) {
+            native.sendInputEvent(HD_IN_POINTER_AXIS, 0, Math.round(vert * 100));
+          }
+          if (horiz !== 0) {
+            native.sendInputEvent(HD_IN_POINTER_AXIS, 1, Math.round(horiz * 100));
           }
         })
 
-      if (this.showHud) {
-        Column({ space: 8 }) {
-          Row({ space: 12 }) {
-            Text('HarmonyDeck M4')
-              .fontSize(15)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
+      Stack({ alignContent: Alignment.TopStart }) {
+        if (this.showHud) {
+          Column({ space: 8 }) {
+            Row({ space: 12 }) {
+              Text('HarmonyDeck M4')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
 
-            Text(`Compositor: ${this.stats.running ? 'RUNNING' : 'STOPPED'}`)
-              .fontSize(12)
-              .fontColor(this.stats.running ? '#00FF66' : '#FF4444')
-
-            Text(`Clients: ${this.stats.clientCount}`)
-              .fontSize(12)
-              .fontColor('#00D0FF')
-
-            Text(`Frames: ${this.stats.frameCount}`)
-              .fontSize(12)
-              .fontColor('#FFD700')
-
-            if (this.stats.lastWidth > 0) {
-              Text(`Res: ${this.stats.lastWidth}x${this.stats.lastHeight}`)
+              Text(`Compositor: ${this.stats.running ? 'RUNNING' : 'STOPPED'}`)
                 .fontSize(12)
-                .fontColor('#E0E0E0')
+                .fontColor(this.stats.running ? '#00FF66' : '#FF4444')
+
+              Text(`Clients: ${this.stats.clientCount}`)
+                .fontSize(12)
+                .fontColor('#00D0FF')
+
+              Text(`Frames: ${this.stats.frameCount}`)
+                .fontSize(12)
+                .fontColor('#FFD700')
+
+              if (this.stats.lastWidth > 0) {
+                Text(`Res: ${this.stats.lastWidth}x${this.stats.lastHeight}`)
+                  .fontSize(12)
+                  .fontColor('#E0E0E0')
+              }
+
+              Blank()
+
+              Button('Hide HUD')
+                .fontSize(11)
+                .height(26)
+                .backgroundColor('#334466')
+                .focusable(false)
+                .onClick(() => {
+                  this.showHud = false;
+                })
             }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor('#CC1B2838')
+            .borderRadius(6)
 
-            Blank()
-
-            Button('Hide HUD')
-              .fontSize(11)
-              .height(26)
-              .backgroundColor('#334466')
-              .onClick(() => {
-                this.showHud = false;
-              })
+            Scroll() {
+              Text(this.output)
+                .fontFamily('monospace')
+                .fontSize(10)
+                .fontColor('#C0C0C0')
+                .width('100%')
+            }
+            .height(120)
+            .width('100%')
+            .padding(8)
+            .backgroundColor('#AA0D131B')
+            .borderRadius(6)
           }
           .width('100%')
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-          .backgroundColor('#CC1B2838')
-          .borderRadius(6)
-
-          Scroll() {
-            Text(this.output)
-              .fontFamily('monospace')
-              .fontSize(10)
-              .fontColor('#C0C0C0')
-              .width('100%')
-          }
-          .height(120)
-          .width('100%')
-          .padding(8)
-          .backgroundColor('#AA0D131B')
-          .borderRadius(6)
+          .padding(10)
+          .hitTestBehavior(HitTestMode.Transparent)
+        } else {
+          Button(`HUD ${this.stats.lastWidth}x${this.stats.lastHeight} #${this.stats.frameCount}`)
+            .fontSize(10)
+            .height(22)
+            .margin({ top: 6, left: 6 })
+            .backgroundColor('#661B2838')
+            .fontColor('#CCCCCC')
+            .focusable(false)
+            .onClick(() => {
+              this.showHud = true;
+            })
         }
-        .width('100%')
-        .padding(10)
-        .hitTestBehavior(HitTestMode.Transparent)
-      } else {
-        Button(`HUD (${this.stats.frameCount})`)
-          .fontSize(10)
-          .height(22)
-          .margin({ top: 6, left: 6 })
-          .backgroundColor('#661B2838')
-          .fontColor('#CCCCCC')
-          .focusable(false)
-          .onClick(() => {
-            this.showHud = true;
-          })
       }
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(HitTestMode.Transparent)
     }
-    .backgroundColor('#0D1117')
+    .id('hd_root')
+    .backgroundColor('#000000')
     .width('100%')
     .height('100%')
+    .focusable(true)
+    .defaultFocus(true)
+    .onKeyEvent((event: KeyEvent) => {
+      this.handleKeyEvent(event);
+    })
+    .onBlur(() => {
+      this.releasePressedKeys();
+    })
   }
 }

@@ -9,6 +9,7 @@ DEVICE="${HD_DEVICE:-ohos@matebook}"
 DURATION=30
 TCP_SINK=""
 DUMP_PNG=""
+GEOMETRY="${HD_GEOMETRY:-1920x1080}"
 STEAM_LANG="${HD_STEAM_LANG:-en_US.UTF-8}"
 TZ_VAL="${HD_TZ:-Asia/Shanghai}"
 
@@ -18,6 +19,7 @@ while [ "$#" -gt 0 ]; do
         --duration) DURATION="$2"; shift 2 ;;
         --tcp-sink) TCP_SINK="$2"; shift 2 ;;
         --dump-png) DUMP_PNG="$2"; shift 2 ;;
+        --geometry) GEOMETRY="$2"; shift 2 ;;
         --lang)     STEAM_LANG="$2"; shift 2 ;;
         --tz)       TZ_VAL="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -32,23 +34,27 @@ else
     COMP_MAX_FRAMES=0
 fi
 COMP_TCP_FLAG=""
+COMP_INPUT_FLAG="--input-port 8347"
 if [ -n "$TCP_SINK" ]; then
     COMP_TCP_FLAG="--tcp-sink $TCP_SINK"
+    COMP_INPUT_FLAG="--input-sink 127.0.0.1:8346 --input-port 8347"
 fi
 COMP_DUMP_FLAG=""
 if [ -n "$DUMP_PNG" ]; then
     COMP_DUMP_FLAG="--dump-ppm /data/storage/el2/base/files/steam/steam_frame.ppm"
 fi
 
-ssh -p 8022 "$DEVICE" "sh -s -- '$DURATION' '$COMP_TIMEOUT' '$COMP_MAX_FRAMES' '$COMP_TCP_FLAG' '$COMP_DUMP_FLAG' '$STEAM_LANG' '$TZ_VAL'" <<'OHOS'
+ssh -p 8022 "$DEVICE" "sh -s -- '$DURATION' '$COMP_TIMEOUT' '$COMP_MAX_FRAMES' '$COMP_TCP_FLAG' '$COMP_INPUT_FLAG' '$COMP_DUMP_FLAG' '$GEOMETRY' '$STEAM_LANG' '$TZ_VAL'" <<'OHOS'
 set -u
 DURATION="$1"
 COMP_TIMEOUT="$2"
 COMP_MAX_FRAMES="$3"
 COMP_TCP_FLAG="$4"
-COMP_DUMP_FLAG="$5"
-STEAM_LANG="$6"
-TZ_VAL="$7"
+COMP_INPUT_FLAG="$5"
+COMP_DUMP_FLAG="$6"
+GEOMETRY="$7"
+STEAM_LANG="$8"
+TZ_VAL="$9"
 
 BASE=/data/storage/el2/base/files/steam
 FEX_BASE=/data/storage/el2/base/files/fex/m2-EQQirf
@@ -91,9 +97,9 @@ VIRGL_PID=$!
 "$FEX_BASE/hd_audio_server" --socket "$HD_AUDIO_SOCKET" > "$BASE/audio_server.log" 2>&1 &
 AUDIO_PID=$!
 
-# 3. Start Wayland compositor (input TCP server on 8346 + optional --tcp-sink / atomic --dump-ppm)
+# 3. Start Wayland compositor (HAP input sink 8346 + CLI input port 8347 + optional --tcp-sink / atomic --dump-ppm)
 # shellcheck disable=SC2086
-"$BASE/hd_compositor" --socket "$WAYLAND_DISPLAY" --input-port 8346 $COMP_TCP_FLAG $COMP_DUMP_FLAG \
+"$BASE/hd_compositor" --socket "$WAYLAND_DISPLAY" $COMP_INPUT_FLAG $COMP_TCP_FLAG $COMP_DUMP_FLAG \
   --max-frames "$COMP_MAX_FRAMES" --timeout "$COMP_TIMEOUT" > "$BASE/comp.log" 2>&1 &
 COMP_PID=$!
 
@@ -105,9 +111,9 @@ while [ "$i" -lt 30 ]; do
 done
 ln -sf "$HD_VTEST_SOCKET" "$FEX_BASE/rootfs/tmp/vtest.sock"
 
-# 4. Start Xwayland for Steam CEF
+# 4. Start Xwayland for Steam CEF at crisp resolution (default 1920x1080)
 "$OHOS_GLIBC_LD" --preload "$OHOS_PRELOAD_SO" --library-path "$OHOS_LIBRARY_PATH" \
-  "$BASE/sysroot_noble/usr/bin/Xwayland" :0 -ac -geometry 1280x720 -noreset -shm > "$BASE/xw.log" 2>&1 &
+  "$BASE/sysroot_noble/usr/bin/Xwayland" :0 -ac -geometry "$GEOMETRY" -noreset -shm > "$BASE/xw.log" 2>&1 &
 XW_PID=$!
 sleep 2
 
