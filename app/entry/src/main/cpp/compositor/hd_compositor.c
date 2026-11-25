@@ -863,6 +863,8 @@ static void *tcp_receiver_thread_func(void *arg) {
              inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port));
         int nodelay = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int rcvbuf = 16 * 1024 * 1024;
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         g_server.client_count++;
 
         while (g_server.running) {

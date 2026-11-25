@@ -182,6 +182,8 @@ static void ensure_tcp_sink(void) {
     if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
         int nodelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int sndbuf = 16 * 1024 * 1024;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
         g_server.tcp_fd = s;
         fprintf(stderr, "HD_COMPOSITOR: Connected to TCP sink %s:%d\n",
                 g_server.tcp_sink_host, g_server.tcp_sink_port);
@@ -565,13 +567,6 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 
             wl_shm_buffer_begin_access(shm);
 
-            uint32_t non_zero = 0;
-            const uint32_t *p = (const uint32_t *)pixels;
-            int count = (height * stride) / 4;
-            for (int i = 0; i < count; i++) {
-                if (p[i] != 0) non_zero++;
-            }
-
             g_server.frame_count++;
             g_server.active_surface = resource;
             g_server.active_w = width;
@@ -579,7 +574,14 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
             if (!g_server.kbd_focus_surface) {
                 ensure_keyboard_focus();
             }
-            if (g_server.frame_count <= 10 || g_server.frame_count % 30 == 0 || g_server.dump_ppm_path) {
+            int log_frame = (g_server.frame_count <= 10 || g_server.frame_count % 60 == 0 || g_server.dump_ppm_path != NULL);
+            if (log_frame) {
+                uint32_t non_zero = 0;
+                const uint32_t *p = (const uint32_t *)pixels;
+                int count = (height * stride) / 4;
+                for (int i = 0; i < count; i++) {
+                    if (p[i] != 0) non_zero++;
+                }
                 fprintf(stderr, "HD_COMPOSITOR_FRAME: #%d %dx%d stride=%d fmt=0x%08x non_zero_pixels=%u/%d\n",
                         g_server.frame_count, width, height, stride, format, non_zero, count);
             }
@@ -590,6 +592,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 
             ensure_tcp_sink();
             if (g_server.tcp_fd >= 0) {
+                uint32_t t0 = now_ms();
                 struct __attribute__((packed)) {
                     uint32_t magic;
                     uint32_t width;
@@ -613,7 +616,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
                     close(g_server.tcp_fd);
                     g_server.tcp_fd = -1;
                 } else if (g_server.frame_count <= 5 || g_server.frame_count % 60 == 0) {
-                    fprintf(stderr, "HD_COMPOSITOR: Sent frame #%d to TCP sink, ack=%u\n", g_server.frame_count, ack);
+                    uint32_t dt = now_ms() - t0;
+                    fprintf(stderr, "HD_COMPOSITOR: Sent frame #%d to TCP sink, ack=%u (%ums)\n",
+                            g_server.frame_count, ack, dt);
                 }
             }
 

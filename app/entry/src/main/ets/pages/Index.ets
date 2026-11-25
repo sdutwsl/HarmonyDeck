@@ -148,10 +148,16 @@ struct Index {
   private xcWidth: number = 1920;
   private xcHeight: number = 1080;
   private mouseLeftActive: boolean = false;
+  private lastMoveTs: number = 0;
   private pressedKeys: Set<number> = new Set<number>();
   private lastEnterDownTs: number = 0;
 
-  private sendNormPointerMove(x: number, y: number): void {
+  private sendNormPointerMove(x: number, y: number, force: boolean = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastMoveTs < 16) {
+      return;
+    }
+    this.lastMoveTs = now;
     const w = this.xcWidth > 0 ? this.xcWidth : 1920;
     const h = this.xcHeight > 0 ? this.xcHeight : 1080;
     const nx = Math.max(0, Math.min(10000, Math.round((x / w) * 10000)));
@@ -272,7 +278,8 @@ struct Index {
           if (h > 0) this.xcHeight = h;
         })
         .onMouse((event: MouseEvent) => {
-          this.sendNormPointerMove(event.x, event.y);
+          const isMove = event.action === MouseAction.Move;
+          this.sendNormPointerMove(event.x, event.y, !isMove);
           let btn = BTN_LEFT;
           if (event.button === MouseButton.Right) {
             btn = BTN_RIGHT;
@@ -298,7 +305,7 @@ struct Index {
           if (this.mouseLeftActive || event.source === SourceType.Mouse) return;
           if (event.touches.length === 0) return;
           const t = event.touches[0];
-          this.sendNormPointerMove(t.x, t.y);
+          this.sendNormPointerMove(t.x, t.y, event.type !== TouchType.Move);
           if (event.type === TouchType.Down) {
             try {
               focusControl.requestFocus('hd_root');

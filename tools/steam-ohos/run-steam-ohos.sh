@@ -117,13 +117,14 @@ ln -sf "$HD_VTEST_SOCKET" "$FEX_BASE/rootfs/tmp/vtest.sock"
 XW_PID=$!
 sleep 2
 
-# 5. Start native ARM64 Steam Big Picture
+# 5. Start native ARM64 Steam Big Picture (use Skia 2D software compositor instead of slow llvmpipe 3D GL)
 export DISPLAY=:0
 export OHOS_MAIN_EXE="$BASE/steam_root/steamrtarm64/steam"
 "$OHOS_GLIBC_LD" --preload "$OHOS_PRELOAD_SO" --library-path "$OHOS_LIBRARY_PATH" \
   "$BASE/steam_root/steamrtarm64/steam" \
   -clientbeta steamdeck_publicbeta -noverifyfiles -skipinitialbootstrap \
-  -no-cef-sandbox -cef-ozone-platform=x11 -gamepadui -v > "$BASE/steam.log" 2>&1 &
+  -no-cef-sandbox -cef-ozone-platform=x11 -cef-disable-gpu -cef-disable-gpu-compositing \
+  -gamepadui -v > "$BASE/steam.log" 2>&1 &
 STEAM_PID=$!
 
 cleanup() {
