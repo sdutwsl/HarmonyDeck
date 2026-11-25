@@ -1,0 +1,212 @@
+Back host-coherent Venus memory with OHOS native buffers (opt-in: HD_VKR_NATIVE_BLOB=1).
+
+Maleoon has no exportable fd memory, so the shadow-copy path left some X11 swapchain
+images black and copied every host-visible allocation on each fence wait. Exporting the
+memory as an OH_NativeBuffer lets the guest map it directly. Dedicated images keep the
+shadow path. Also adds vkCreateDevice diagnostics.
+
+Applies on top of virglrenderer-vtest-venus-handshake.patch and
+virglrenderer-vkr-duplicate-swapchain.patch. Deployed as native-virgl/libvirglrenderer.so.1.
+
+diff --git a/src/meson.build b/src/meson.build
+index 6207a743..a42629e1 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -212,6 +212,9 @@ if with_venus
+    virgl_sources += venus_sources
+    virgl_sources += venus_codegen
+    virgl_depends += [venus_dep]
++   if cc.get_define('__OHOS__') != ''
++      virgl_depends += [cc.find_library('native_window'), cc.find_library('native_buffer')]
++   endif
+    if with_host_darwin
+       virgl_sources += ['venus/vkr_metal_helpers.m']
+    endif
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index d99fd828..3946b6b5 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -89,6 +89,15 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   vkr_log("vkr_dispatch_vkCreateDevice enter: pDev=%p qCount=%u extCount=%u",
++           args->physicalDevice,
++           args->pCreateInfo ? args->pCreateInfo->queueCreateInfoCount : 0,
++           args->pCreateInfo ? args->pCreateInfo->enabledExtensionCount : 0);
++   if (args->pCreateInfo) {
++      for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
++         vkr_log("  guest ext[%u]: %s", i, args->pCreateInfo->ppEnabledExtensionNames[i]);
++   }
++
+    /* there can be at most two members sharing a queueFamilyIndex (one
+     * protected-capable, one not), in which case their summed queueCount must
+     * be <= the family's VkQueueFamilyProperties::queueCount.
+@@ -125,8 +134,10 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       }
+ 
+       free(counts);
+-      if (args->ret != VK_SUCCESS)
++      if (args->ret != VK_SUCCESS) {
++         vkr_log("vkr_dispatch_vkCreateDevice: queue check failed ret=%d", args->ret);
+          return;
++      }
+    }
+ 
+    /* append extensions for our own use */
+@@ -147,6 +158,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          break;
+       }
+    }
++   ext_count += physical_dev->ohos_native_blob;
+    if (!guest_has_swapchain)
+       ext_count += 1;
+ #endif
+@@ -174,6 +186,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
+ #ifdef __OHOS__
++      if (physical_dev->ohos_native_blob)
++         exts[ext_count++] = "VK_OHOS_external_memory";
+       if (!guest_has_swapchain)
+          exts[ext_count++] = "VK_KHR_swapchain";
+ #endif
+@@ -190,11 +204,16 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   vkr_log("vkr_dispatch_vkCreateDevice: calling vk->CreateDevice with %u total extensions",
++           args->pCreateInfo->enabledExtensionCount);
++   for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
++      vkr_log("  final ext[%u]: %s", i, args->pCreateInfo->ppEnabledExtensionNames[i]);
++
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
++   vkr_log("vkr_dispatch_vkCreateDevice: host vk->CreateDevice returned %d", args->ret);
+    if (args->ret != VK_SUCCESS) {
+-      vkr_log("vkCreateDevice failed: %d", args->ret);
+       free(exts);
+       free(dev);
+       return;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index ca0248ee..70dae9ec 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -11,6 +11,9 @@
+ #include <string.h>
+ 
+ #ifdef __OHOS__
++#include <native_buffer/native_buffer.h>
++#include <native_window/external_window.h>
++#include <vulkan/vulkan_ohos.h>
+ #include <sys/mman.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -1371,6 +1374,22 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
+ 
++#ifdef __OHOS__
++   /* Maleoon API 23 accepts the OHOS SDK handle bit, 0x2000. */
++   const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
++      alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   const bool native_blob = physical_dev->ohos_native_blob && !res_info &&
++      !(dedicated && dedicated->image) &&
++      !export_info && (property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++   if (native_blob) {
++      local_export_info = (VkExportMemoryAllocateInfo){
++         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++         .pNext = alloc_info->pNext,
++         .handleTypes = 0x2000,
++      };
++      alloc_info->pNext = &local_export_info;
++   } else
++#endif
+    if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+@@ -1493,6 +1512,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = mem_type_index;
+ #ifdef __OHOS__
++   mem->native_blob = native_blob;
+    mem->context = ctx;
+    mem->shadow_fd = -1;
+    mem->shadow_map = NULL;
+@@ -1784,6 +1804,36 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+ 
++#ifdef __OHOS__
++   if (mem->native_blob && !(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)) {
++      struct vkr_device *dev = mem->device;
++      PFN_vkGetMemoryNativeBufferOHOS get_buffer = (PFN_vkGetMemoryNativeBufferOHOS)
++         dev->physical_device->proc_table.GetDeviceProcAddr(
++            dev->base.handle.device, "vkGetMemoryNativeBufferOHOS");
++      const VkMemoryGetNativeBufferInfoOHOS info = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_NATIVE_BUFFER_INFO_OHOS,
++         .memory = mem->base.handle.device_memory,
++      };
++      OH_NativeBuffer *buffer = NULL;
++      if (get_buffer && get_buffer(dev->base.handle.device, &info, &buffer) == VK_SUCCESS && buffer) {
++         OHNativeWindowBuffer *window_buffer = OH_NativeWindow_CreateNativeWindowBufferFromNativeBuffer(buffer);
++         BufferHandle *handle = window_buffer ? OH_NativeWindow_GetBufferHandleFromNative(window_buffer) : NULL;
++         int fd = handle && handle->size > 0 && (uint64_t)handle->size >= blob_size ?
++            os_dupfd_cloexec(handle->fd) : -1;
++         if (window_buffer) OH_NativeWindow_DestroyNativeWindowBuffer(window_buffer);
++         OH_NativeBuffer_Unreference(buffer);
++         if (fd >= 0) {
++            mem->exported = true;
++            *out_blob = (struct virgl_context_blob){
++               .type = VIRGL_RESOURCE_FD_DMABUF,
++               .u.fd = fd,
++               .map_info = map_info,
++            };
++            return true;
++         }
++      }
++   }
++#endif
+    if (mem->mtl_shm && mem->mtl_shm->shm_fd >= 0) {
+       mem->exported = true;
+       *out_blob = (struct virgl_context_blob){
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 9a690c9a..b3dc9c02 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -53,6 +53,7 @@ struct vkr_device_memory {
+ 
+    /* Compatibility path for Host-visible Maleoon memory when Linux external
+     * memory fd export is unavailable. */
++   bool native_blob;
+    int shadow_fd;
+    void *shadow_map;
+    void *host_map;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 5f66aa8c..91dc1162 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -289,6 +289,10 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+    for (uint32_t i = 0; i < count; i++) {
+       VkExtensionProperties *props = &exts[i];
+ 
++#ifdef __OHOS__
++      if (!strcmp(props->extensionName, "VK_OHOS_external_memory"))
++         physical_dev->ohos_native_blob = os_get_option("HD_VKR_NATIVE_BLOB") && !strcmp(os_get_option("HD_VKR_NATIVE_BLOB"), "1");
++#endif
+       if (!strcmp(props->extensionName, "VK_KHR_external_memory_fd"))
+          physical_dev->KHR_external_memory_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf"))
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index ce4abe01..07af71cc 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -24,6 +24,7 @@ struct vkr_physical_device {
+    uint32_t extension_count;
+ 
+    bool KHR_external_memory_fd;
++   bool ohos_native_blob;
+    bool EXT_external_memory_dma_buf;
+    bool KHR_portability_subset;
+ 

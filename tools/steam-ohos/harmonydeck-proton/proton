@@ -162,7 +162,7 @@ cat > "$FEX_APP_CONFIG_LOCATION/Config.json" <<JSON
     "VK_LOADER_LAYERS_DISABLE=~all~",
     "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json",
     "VN_DEBUG=vtest,no_abort",
-    "VN_PERF=no_fence_feedback,no_semaphore_feedback,no_async_queue_submit,no_cmd_batching",
+    "VN_PERF=no_fence_feedback,no_semaphore_feedback,no_query_feedback,no_event_feedback,no_async_queue_submit,no_cmd_batching",
     "VTEST_SOCKET_NAME=$VTEST_SOCK",
     "MESA_DISK_CACHE_DISABLE=true",
     "MESA_SHADER_CACHE_DISABLE=true",
@@ -179,7 +179,7 @@ export OHAUDIO_SOCKET="$AUDIO_SOCK"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
 export VK_LOADER_LAYERS_DISABLE="~all~"
 export VN_DEBUG="${VN_DEBUG:-vtest,no_abort}"
-export VN_PERF=no_fence_feedback,no_semaphore_feedback,no_async_queue_submit,no_cmd_batching
+export VN_PERF=no_fence_feedback,no_semaphore_feedback,no_query_feedback,no_event_feedback,no_async_queue_submit,no_cmd_batching
 export VTEST_SOCKET_NAME="$VTEST_SOCK"
 export MESA_DISK_CACHE_DISABLE=true
 export MESA_SHADER_CACHE_DISABLE=true

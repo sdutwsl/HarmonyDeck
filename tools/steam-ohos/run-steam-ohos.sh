@@ -12,6 +12,8 @@ DUMP_PNG=""
 GEOMETRY="${HD_GEOMETRY:-1920x1080}"
 STEAM_LANG="${HD_STEAM_LANG:-en_US.UTF-8}"
 TZ_VAL="${HD_TZ:-Asia/Shanghai}"
+SOFTWARE_CEF="${HD_SOFTWARE_CEF:-0}"
+WEBHELPER_EXTRA="${HD_WEBHELPER_EXTRA:-}"   # extra steamwebhelper switches for diagnostics
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -22,6 +24,7 @@ while [ "$#" -gt 0 ]; do
         --geometry) GEOMETRY="$2"; shift 2 ;;
         --lang)     STEAM_LANG="$2"; shift 2 ;;
         --tz)       TZ_VAL="$2"; shift 2 ;;
+        --software-cef) SOFTWARE_CEF=1; shift 1 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -44,7 +47,7 @@ if [ -n "$DUMP_PNG" ]; then
     COMP_DUMP_FLAG="--dump-ppm /data/storage/el2/base/files/steam/steam_frame.ppm"
 fi
 
-ssh -p 8022 "$DEVICE" "sh -s -- '$DURATION' '$COMP_TIMEOUT' '$COMP_MAX_FRAMES' '$COMP_TCP_FLAG' '$COMP_INPUT_FLAG' '$COMP_DUMP_FLAG' '$GEOMETRY' '$STEAM_LANG' '$TZ_VAL'" <<'OHOS'
+ssh -p 8022 "$DEVICE" "sh -s -- '$DURATION' '$COMP_TIMEOUT' '$COMP_MAX_FRAMES' '$COMP_TCP_FLAG' '$COMP_INPUT_FLAG' '$COMP_DUMP_FLAG' '$GEOMETRY' '$STEAM_LANG' '$TZ_VAL' '$SOFTWARE_CEF' '$WEBHELPER_EXTRA'" <<'OHOS'
 set -u
 DURATION="$1"
 COMP_TIMEOUT="$2"
@@ -55,6 +58,8 @@ COMP_DUMP_FLAG="$6"
 GEOMETRY="$7"
 STEAM_LANG="$8"
 TZ_VAL="$9"
+SOFTWARE_CEF="${10}"
+WEBHELPER_EXTRA="${11}"
 
 BASE=/data/storage/el2/base/files/steam
 FEX_BASE=/data/storage/el2/base/files/fex/m2-EQQirf
@@ -85,11 +90,20 @@ export XKB_CONFIG_ROOT="$BASE/sysroot_noble/usr/share/X11/xkb"
 export FONTCONFIG_PATH="$BASE/sysroot_noble/etc/fonts"
 export HD_VTEST_SOCKET="$BASE/tmp/vtest.sock"
 export HD_AUDIO_SOCKET="$BASE/tmp/ohaudio.sock"
+export VK_ICD_FILENAMES="$BASE/sysroot_noble/usr/share/vulkan/icd.d/virtio_icd.json"
+export VK_DRIVER_FILES="$BASE/sysroot_noble/usr/share/vulkan/icd.d/virtio_icd.json"
+export VN_DEBUG="vtest,no_abort"
+export VN_PERF="no_fence_feedback,no_semaphore_feedback,no_query_feedback,no_event_feedback,no_async_queue_submit,no_cmd_batching,no_tiled_wsi_image"
+export VTEST_SOCKET_NAME="$HD_VTEST_SOCKET"
 export STEAM_STEAMRT_RECURSION_GUARD=1
 
-# 1. Start shared Venus (virgl_test_server) for Proton/DXVK games
-LD_LIBRARY_PATH="$FEX_BASE/virgl:/system/lib64" \
-  "$FEX_BASE/virgl/virgl_test_server" --venus --no-virgl --no-fork --multi-clients \
+# 1. Start shared Venus (virgl_test_server, forking per client + libohos_vk_pin.so to prevent Maleoon ICD unload SIGSEGV)
+#    native-virgl backs host-coherent memory with OHOS native buffers, so guests map GPU memory directly
+#    instead of copying every host-visible allocation through a shadow on each fence wait.
+LD_PRELOAD="$BASE/libohos_vk_pin.so" \
+HD_VKR_NATIVE_BLOB="${HD_VKR_NATIVE_BLOB:-1}" \
+LD_LIBRARY_PATH="$BASE/native-virgl:$FEX_BASE/virgl:/system/lib64" \
+  "$FEX_BASE/virgl/virgl_test_server" --venus --no-virgl \
   --socket-path "$HD_VTEST_SOCKET" > "$BASE/virgl.log" 2>&1 &
 VIRGL_PID=$!
 
@@ -117,13 +131,27 @@ ln -sf "$HD_VTEST_SOCKET" "$FEX_BASE/rootfs/tmp/vtest.sock"
 XW_PID=$!
 sleep 2
 
-# 5. Start native ARM64 Steam Big Picture (use Skia 2D software compositor instead of slow llvmpipe 3D GL)
+# 5. Start native ARM64 Steam Big Picture (hardware Maleoon 916 ANGLE Vulkan via Venus by default)
 export DISPLAY=:0
 export OHOS_MAIN_EXE="$BASE/steam_root/steamrtarm64/steam"
+if [ "$SOFTWARE_CEF" = "1" ]; then
+    export OHOS_WEBHELPER_FLAGS="--no-sandbox --no-zygote --in-process-gpu -AudioServiceOutOfProcess"
+    CEF_FLAGS="-cef-disable-gpu -cef-disable-gpu-compositing"
+else
+    # composer-mode: 1=System 2=OpenGL 3=Gamescope. Steam picks OpenGL whenever CEF is GPU accelerated, and that
+    # composer re-reads every CEF frame through X11 and redraws it with llvmpipe (~400% CPU). Let CEF present directly.
+    export OHOS_WEBHELPER_FLAGS="--no-sandbox --no-zygote --in-process-gpu -AudioServiceOutOfProcess --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist --composer-mode=1"
+    export DD_WEBHELPER_ARGS="$OHOS_WEBHELPER_FLAGS"
+    CEF_FLAGS="-cef-force-gpu -cef-use-gl=angle -cef-use-angle=vulkan"
+fi
+if [ -n "$WEBHELPER_EXTRA" ]; then
+    export OHOS_WEBHELPER_FLAGS="$OHOS_WEBHELPER_FLAGS $WEBHELPER_EXTRA"
+fi
+# shellcheck disable=SC2086
 "$OHOS_GLIBC_LD" --preload "$OHOS_PRELOAD_SO" --library-path "$OHOS_LIBRARY_PATH" \
   "$BASE/steam_root/steamrtarm64/steam" \
   -clientbeta steamdeck_publicbeta -noverifyfiles -skipinitialbootstrap \
-  -no-cef-sandbox -cef-ozone-platform=x11 -cef-disable-gpu -cef-disable-gpu-compositing \
+  -no-cef-sandbox -cef-ozone-platform=x11 $CEF_FLAGS \
   -gamepadui -v > "$BASE/steam.log" 2>&1 &
 STEAM_PID=$!
 

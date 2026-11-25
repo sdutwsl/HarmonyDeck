@@ -1497,13 +1497,16 @@ static char *rewrite_shell_cmd(const char *cmd) {
         size_t dir_len = (size_t)(wh_sh - start);
         const char *rest = wh_sh + strlen("/steamwebhelper.sh");
         if (*rest == '"' || *rest == '\'') rest++;
-        size_t out_sz = strlen(cmd) + dir_len + strlen(ld_so) + strlen(preload_so) + strlen(lib_path) + 256;
+        const char *wh_flags = getenv("OHOS_WEBHELPER_FLAGS");
+        if (!wh_flags || !*wh_flags) {
+            wh_flags = "--no-sandbox --no-zygote --in-process-gpu -AudioServiceOutOfProcess";
+        }
+        size_t out_sz = strlen(cmd) + dir_len + strlen(ld_so) + strlen(preload_so) + strlen(lib_path) + strlen(wh_flags) + 256;
         char *out = malloc(out_sz);
         if (!out) return NULL;
         snprintf(out, out_sz,
-                 "LIBGL_KOPPER_DISABLE=true %s --preload %s --library-path %s %.*s/steamwebhelper "
-                 "--no-sandbox --no-zygote --in-process-gpu -AudioServiceOutOfProcess%s",
-                 ld_so, preload_so, lib_path, (int)dir_len, start, rest);
+                 "LIBGL_KOPPER_DISABLE=true %s --preload %s --library-path %s %.*s/steamwebhelper %s%s",
+                 ld_so, preload_so, lib_path, (int)dir_len, start, wh_flags, rest);
         return out;
     }
 
@@ -1805,4 +1808,109 @@ int system(const char *command) {
         return r;
     }
     return real_system(command);
+}
+
+/* ------------------------------------------------------------------------- *
+ * xcb_put_image: bounce large uploads out of GPU-shared memory.
+ *
+ * Mesa's software X11 WSI hands the mapped blit buffer straight to
+ * xcb_put_image(). Under Venus that buffer is Maleoon HOST_COHERENT memory,
+ * mapped Normal-NC; the kernel's copy_from_user() reads it at ~0.24 GB/s, so a
+ * 1080p frame blocks in writev() for ~34 ms. LDNP pulls the same bytes into
+ * cached memory in ~2 ms and the socket write then takes ~1.4 ms.
+ * ------------------------------------------------------------------------- */
+#define HD_PUT_IMAGE_BOUNCE_MIN (64u * 1024u)
+
+typedef struct { unsigned int sequence; } hd_xcb_void_cookie_t;
+typedef hd_xcb_void_cookie_t (*hd_xcb_put_image_fn)(
+    void *, uint8_t, uint32_t, uint32_t, uint16_t, uint16_t, int16_t, int16_t,
+    uint8_t, uint8_t, uint32_t, const uint8_t *);
+
+struct hd_bounce {
+    size_t cap;
+    uint8_t *data;
+};
+
+static pthread_key_t g_bounce_key;
+static pthread_once_t g_bounce_once = PTHREAD_ONCE_INIT;
+
+static void hd_bounce_free(void *p) {
+    struct hd_bounce *b = p;
+    if (b) {
+        free(b->data);
+        free(b);
+    }
+}
+
+static void hd_bounce_key_init(void) {
+    pthread_key_create(&g_bounce_key, hd_bounce_free);
+}
+
+static uint8_t *hd_bounce_get(size_t len) {
+    pthread_once(&g_bounce_once, hd_bounce_key_init);
+    struct hd_bounce *b = pthread_getspecific(g_bounce_key);
+    if (!b) {
+        b = calloc(1, sizeof(*b));
+        if (!b) return NULL;
+        pthread_setspecific(g_bounce_key, b);
+    }
+    if (b->cap < len) {
+        void *p = NULL;
+        size_t cap = (len + 4095) & ~(size_t)4095;
+        if (posix_memalign(&p, 64, cap) != 0) return NULL;
+        free(b->data);
+        b->data = p;
+        b->cap = cap;
+    }
+    return b->data;
+}
+
+static void hd_copy_from_nc(uint8_t *dst, const uint8_t *src, size_t len) {
+    size_t blocks = len / 64;
+    size_t tail = len % 64;
+    if (blocks) {
+        __asm__ volatile(
+            "1:\n"
+            "ldnp q0, q1, [%1]\n"
+            "ldnp q2, q3, [%1, #32]\n"
+            "add %1, %1, #64\n"
+            "stp q0, q1, [%0]\n"
+            "stp q2, q3, [%0, #32]\n"
+            "add %0, %0, #64\n"
+            "subs %2, %2, #1\n"
+            "b.ne 1b\n"
+            : "+r"(dst), "+r"(src), "+r"(blocks)
+            :
+            : "v0", "v1", "v2", "v3", "memory", "cc");
+    }
+    if (tail) memcpy(dst, src, tail);
+}
+
+__attribute__((visibility("default")))
+hd_xcb_void_cookie_t xcb_put_image(void *c, uint8_t format, uint32_t drawable, uint32_t gc,
+                                   uint16_t width, uint16_t height, int16_t dst_x, int16_t dst_y,
+                                   uint8_t left_pad, uint8_t depth, uint32_t data_len,
+                                   const uint8_t *data) {
+    static hd_xcb_put_image_fn real_fn;
+    hd_xcb_put_image_fn fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (hd_xcb_put_image_fn)dlsym(RTLD_NEXT, "xcb_put_image");
+        if (!fn) {
+            void *lib = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
+            if (lib) fn = (hd_xcb_put_image_fn)dlsym(lib, "xcb_put_image");
+        }
+        if (!fn) {
+            hd_xcb_void_cookie_t none = { 0 };
+            return none;
+        }
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+    }
+    if (data && data_len >= HD_PUT_IMAGE_BOUNCE_MIN) {
+        uint8_t *bounce = hd_bounce_get(data_len);
+        if (bounce) {
+            hd_copy_from_nc(bounce, data, data_len);
+            data = bounce;
+        }
+    }
+    return fn(c, format, drawable, gc, width, height, dst_x, dst_y, left_pad, depth, data_len, data);
 }
