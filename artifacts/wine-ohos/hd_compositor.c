@@ -6,8 +6,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <time.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -47,6 +49,21 @@ struct hd_server {
     char tcp_sink_host[64];
     int tcp_sink_port;
     time_t last_tcp_retry;
+    pthread_t tcp_thread;
+    int tcp_thread_started;
+    pthread_mutex_t frame_mtx;
+    pthread_cond_t frame_cv;
+    uint8_t *staged_buf;
+    size_t staged_cap;
+    uint32_t staged_w;
+    uint32_t staged_h;
+    uint32_t staged_stride;
+    uint32_t staged_fmt;
+    uint32_t staged_dirty_y0;
+    uint32_t staged_dirty_y1;
+    uint64_t staged_seq;
+    int staged_force_full;
+    int sender_stop;
     int input_port;
     char input_sink_host[64];
     int input_sink_port;
@@ -60,6 +77,14 @@ struct hd_server {
     int max_frames;
     int timeout_sec;
     int frame_count;
+    uint32_t stat_t0;
+    uint32_t stat_commits;
+    uint32_t stat_max_gap;
+    uint32_t stat_last_commit;
+    uint32_t stat_gap_hist[4]; /* <=20ms, <=37ms, <=55ms, more */
+    uint32_t stat_sent;      /* frame_mtx */
+    uint32_t stat_send_ms;   /* frame_mtx */
+    uint64_t stat_send_bytes; /* frame_mtx */
     uint32_t serial;
 
     struct wl_resource *active_surface;
@@ -85,6 +110,9 @@ struct hd_surface {
     struct wl_list frame_callbacks;
     struct hd_xdg_surface *xdg_surface;
     int is_cursor;
+    int has_damage;
+    int dmg_y0;
+    int dmg_y1;
 };
 
 struct hd_frame_cb {
@@ -132,6 +160,53 @@ static uint32_t now_ms(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
 }
 
+/* OHOS thread QoS (user-interactive) keeps the frame path on the performance cores. */
+static void raise_thread_qos(const char *name) {
+    static int (*set_qos)(int);
+    static int tried;
+    if (!tried) {
+        void *lib = dlopen("libqos.so", RTLD_NOW);
+        if (lib) set_qos = (int (*)(int))dlsym(lib, "OH_QoS_SetThreadQoS");
+        tried = 1;
+    }
+    int rc = set_qos ? set_qos(5 /* QOS_USER_INTERACTIVE */) : -1;
+    fprintf(stderr, "HD_COMPOSITOR: %s thread QoS rc=%d\n", name, rc);
+}
+
+/* One line every 2 s of activity: how fast the client commits and how fast the HAP takes frames. */
+static void note_commit_stats(void) {
+    uint32_t now = now_ms();
+    if (g_server.stat_last_commit) {
+        uint32_t gap = now - g_server.stat_last_commit;
+        if (gap > g_server.stat_max_gap) g_server.stat_max_gap = gap;
+        g_server.stat_gap_hist[gap <= 20 ? 0 : gap <= 37 ? 1 : gap <= 55 ? 2 : 3]++;
+    }
+    g_server.stat_last_commit = now;
+    g_server.stat_commits++;
+    if (!g_server.stat_t0) {
+        g_server.stat_t0 = now;
+        return;
+    }
+    uint32_t dt = now - g_server.stat_t0;
+    if (dt < 2000) return;
+    pthread_mutex_lock(&g_server.frame_mtx);
+    uint32_t sent = g_server.stat_sent;
+    uint32_t send_ms = g_server.stat_send_ms;
+    uint64_t bytes = g_server.stat_send_bytes;
+    g_server.stat_sent = 0;
+    g_server.stat_send_ms = 0;
+    g_server.stat_send_bytes = 0;
+    pthread_mutex_unlock(&g_server.frame_mtx);
+    fprintf(stderr, "HD_COMPOSITOR_STATS: commit=%.1ffps sent=%.1ffps send+ack=%.1fms avg=%lluKB max_gap=%ums gaps[20/37/55/+]=%u/%u/%u/%u dt=%ums\n",
+            g_server.stat_commits * 1000.0 / dt, sent * 1000.0 / dt, sent ? (double)send_ms / sent : 0.0,
+            (unsigned long long)(sent ? bytes / sent / 1024 : 0), g_server.stat_max_gap,
+            g_server.stat_gap_hist[0], g_server.stat_gap_hist[1], g_server.stat_gap_hist[2], g_server.stat_gap_hist[3], dt);
+    memset(g_server.stat_gap_hist, 0, sizeof(g_server.stat_gap_hist));
+    g_server.stat_t0 = now;
+    g_server.stat_commits = 0;
+    g_server.stat_max_gap = 0;
+}
+
 static int write_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
@@ -162,14 +237,14 @@ static int read_all(int fd, void *buf, size_t len) {
     return 0;
 }
 
-static void ensure_tcp_sink(void) {
-    if (g_server.tcp_fd >= 0 || g_server.tcp_sink_port <= 0) return;
+static int ensure_tcp_sink(void) {
+    if (g_server.tcp_fd >= 0 || g_server.tcp_sink_port <= 0) return 0;
     time_t now = time(NULL);
-    if (now - g_server.last_tcp_retry < 1) return;
+    if (now - g_server.last_tcp_retry < 1) return 0;
     g_server.last_tcp_retry = now;
 
     int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return;
+    if (s < 0) return 0;
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -187,9 +262,143 @@ static void ensure_tcp_sink(void) {
         g_server.tcp_fd = s;
         fprintf(stderr, "HD_COMPOSITOR: Connected to TCP sink %s:%d\n",
                 g_server.tcp_sink_host, g_server.tcp_sink_port);
+        return 1;
     } else {
         close(s);
+        return 0;
     }
+}
+
+static void *tcp_sender_thread_func(void *arg) {
+    (void)arg;
+    raise_thread_qos("tcp_sender");
+    uint8_t *send_buf = NULL;
+    size_t send_cap = 0;
+    uint64_t last_sent_seq = 0;
+    uint32_t sent_count = 0;
+    uint32_t coalesced_total = 0;
+    int need_full_sync = 1;
+
+    for (;;) {
+        if (g_server.tcp_fd < 0) {
+            if (ensure_tcp_sink()) {
+                need_full_sync = 1;
+            }
+        }
+
+        uint32_t w = 0, h = 0, stride = 0, fmt = 0, y0 = 0, y1 = 0;
+        size_t payload_len = 0;
+        uint32_t coalesced = 0;
+
+        pthread_mutex_lock(&g_server.frame_mtx);
+        while (!g_server.sender_stop) {
+            int have_work = (g_server.staged_seq > 0) &&
+                            (g_server.tcp_fd >= 0) &&
+                            (g_server.staged_seq != last_sent_seq || need_full_sync);
+            if (have_work) break;
+            if (g_server.tcp_fd < 0) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += 1;
+                pthread_cond_timedwait(&g_server.frame_cv, &g_server.frame_mtx, &ts);
+                break;
+            }
+            pthread_cond_wait(&g_server.frame_cv, &g_server.frame_mtx);
+        }
+        if (g_server.sender_stop) {
+            pthread_mutex_unlock(&g_server.frame_mtx);
+            break;
+        }
+        if (g_server.tcp_fd < 0 || g_server.staged_seq == 0 ||
+            (g_server.staged_seq == last_sent_seq && !need_full_sync)) {
+            pthread_mutex_unlock(&g_server.frame_mtx);
+            continue;
+        }
+
+        w = g_server.staged_w;
+        h = g_server.staged_h;
+        stride = g_server.staged_stride;
+        fmt = g_server.staged_fmt;
+        if (need_full_sync || g_server.staged_force_full || g_server.staged_dirty_y0 >= g_server.staged_dirty_y1) {
+            y0 = 0;
+            y1 = h;
+        } else {
+            y0 = g_server.staged_dirty_y0;
+            y1 = g_server.staged_dirty_y1;
+            if (y1 > h) y1 = h;
+        }
+        payload_len = (size_t)(y1 - y0) * (size_t)stride;
+        if (payload_len > send_cap) {
+            uint8_t *nb = realloc(send_buf, payload_len);
+            if (!nb) {
+                pthread_mutex_unlock(&g_server.frame_mtx);
+                continue;
+            }
+            send_buf = nb;
+            send_cap = payload_len;
+        }
+        if (payload_len > 0) {
+            memcpy(send_buf, g_server.staged_buf + (size_t)y0 * (size_t)stride, payload_len);
+        }
+        if (g_server.staged_seq > last_sent_seq + 1) {
+            coalesced = (uint32_t)(g_server.staged_seq - last_sent_seq - 1);
+        }
+        last_sent_seq = g_server.staged_seq;
+        g_server.staged_dirty_y0 = h;
+        g_server.staged_dirty_y1 = 0;
+        g_server.staged_force_full = 0;
+        need_full_sync = 0;
+        pthread_mutex_unlock(&g_server.frame_mtx);
+
+        if (payload_len == 0) continue;
+
+        uint32_t t0 = now_ms();
+        struct __attribute__((packed)) {
+            uint32_t magic;
+            uint32_t width;
+            uint32_t height;
+            uint32_t stride;
+            uint32_t format;
+            uint32_t y_off;
+            uint32_t y_rows;
+            uint32_t data_len;
+        } hdr = {
+            .magic = 0x48444632u, /* 'HDF2' */
+            .width = w,
+            .height = h,
+            .stride = stride,
+            .format = fmt,
+            .y_off = y0,
+            .y_rows = y1 - y0,
+            .data_len = (uint32_t)payload_len,
+        };
+        uint32_t ack = 0;
+        if (write_all(g_server.tcp_fd, &hdr, sizeof(hdr)) < 0 ||
+            write_all(g_server.tcp_fd, send_buf, payload_len) < 0 ||
+            read_all(g_server.tcp_fd, &ack, sizeof(ack)) < 0) {
+            fprintf(stderr, "HD_COMPOSITOR_WARN: TCP sink disconnected, will retry\n");
+            close(g_server.tcp_fd);
+            g_server.tcp_fd = -1;
+            need_full_sync = 1;
+        } else {
+            sent_count++;
+            coalesced_total += coalesced;
+            pthread_mutex_lock(&g_server.frame_mtx);
+            g_server.stat_sent++;
+            g_server.stat_send_ms += now_ms() - t0;
+            g_server.stat_send_bytes += payload_len;
+            pthread_mutex_unlock(&g_server.frame_mtx);
+            if (sent_count <= 5 || sent_count % 60 == 0) {
+                uint32_t dt = now_ms() - t0;
+                fprintf(stderr, "HD_COMPOSITOR: Sent frame #%u (rows %u..%u/%u, %zuKB) ack=%u (%ums, coalesced=%u)\n",
+                        sent_count, y0, y1, h, payload_len / 1024, ack, dt, coalesced_total);
+                coalesced_total = 0;
+            }
+        }
+    }
+
+    free(send_buf);
+    return NULL;
 }
 
 static void ensure_pointer_focus(void) {
@@ -513,9 +722,27 @@ static void surface_attach(struct wl_client *client, struct wl_resource *resourc
     surface->pending_buffer = buffer;
 }
 
+static void record_surface_damage(struct hd_surface *surface, int32_t y, int32_t height) {
+    if (!surface || height <= 0) return;
+    int64_t y0 = y < 0 ? 0 : (int64_t)y;
+    int64_t y1 = (int64_t)y + (int64_t)height;
+    if (y1 <= 0) return;
+    if (y1 > 65536) y1 = 65536;
+    if (!surface->has_damage) {
+        surface->has_damage = 1;
+        surface->dmg_y0 = (int)y0;
+        surface->dmg_y1 = (int)y1;
+    } else {
+        if ((int)y0 < surface->dmg_y0) surface->dmg_y0 = (int)y0;
+        if ((int)y1 > surface->dmg_y1) surface->dmg_y1 = (int)y1;
+    }
+}
+
 static void surface_damage(struct wl_client *client, struct wl_resource *resource,
                            int32_t x, int32_t y, int32_t width, int32_t height) {
-    (void)client; (void)resource; (void)x; (void)y; (void)width; (void)height;
+    (void)client; (void)x; (void)width;
+    struct hd_surface *surface = wl_resource_get_user_data(resource);
+    record_surface_damage(surface, y, height);
 }
 
 static void surface_frame(struct wl_client *client, struct wl_resource *resource, uint32_t callback_id) {
@@ -568,6 +795,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
             wl_shm_buffer_begin_access(shm);
 
             g_server.frame_count++;
+            note_commit_stats();
             g_server.active_surface = resource;
             g_server.active_w = width;
             g_server.active_h = height;
@@ -590,37 +818,81 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
                 dump_ppm(g_server.dump_ppm_path, width, height, stride, format, pixels);
             }
 
-            ensure_tcp_sink();
-            if (g_server.tcp_fd >= 0) {
-                uint32_t t0 = now_ms();
-                struct __attribute__((packed)) {
-                    uint32_t magic;
-                    uint32_t width;
-                    uint32_t height;
-                    uint32_t stride;
-                    uint32_t format;
-                    uint32_t data_len;
-                } hdr = {
-                    .magic = 0x48444652,
-                    .width = (uint32_t)width,
-                    .height = (uint32_t)height,
-                    .stride = (uint32_t)stride,
-                    .format = format,
-                    .data_len = (uint32_t)(height * stride),
-                };
-                uint32_t ack = 0;
-                if (write_all(g_server.tcp_fd, &hdr, sizeof(hdr)) < 0 ||
-                    write_all(g_server.tcp_fd, pixels, hdr.data_len) < 0 ||
-                    read_all(g_server.tcp_fd, &ack, sizeof(ack)) < 0) {
-                    fprintf(stderr, "HD_COMPOSITOR_WARN: TCP sink disconnected, will retry\n");
-                    close(g_server.tcp_fd);
-                    g_server.tcp_fd = -1;
-                } else if (g_server.frame_count <= 5 || g_server.frame_count % 60 == 0) {
-                    uint32_t dt = now_ms() - t0;
-                    fprintf(stderr, "HD_COMPOSITOR: Sent frame #%d to TCP sink, ack=%u (%ums)\n",
-                            g_server.frame_count, ack, dt);
+            if (g_server.tcp_sink_port > 0 && height > 0 && stride > 0) {
+                size_t total_bytes = (size_t)height * (size_t)stride;
+                pthread_mutex_lock(&g_server.frame_mtx);
+                int geom_changed = (g_server.staged_w != (uint32_t)width ||
+                                    g_server.staged_h != (uint32_t)height ||
+                                    g_server.staged_stride != (uint32_t)stride ||
+                                    g_server.staged_fmt != format ||
+                                    g_server.staged_buf == NULL);
+                if (total_bytes > g_server.staged_cap) {
+                    uint8_t *nb = realloc(g_server.staged_buf, total_bytes);
+                    if (nb) {
+                        g_server.staged_buf = nb;
+                        g_server.staged_cap = total_bytes;
+                    }
                 }
+                if (g_server.staged_buf && total_bytes <= g_server.staged_cap) {
+                    if (geom_changed) {
+                        memcpy(g_server.staged_buf, pixels, total_bytes);
+                        g_server.staged_w = (uint32_t)width;
+                        g_server.staged_h = (uint32_t)height;
+                        g_server.staged_stride = (uint32_t)stride;
+                        g_server.staged_fmt = format;
+                        g_server.staged_dirty_y0 = 0;
+                        g_server.staged_dirty_y1 = (uint32_t)height;
+                        g_server.staged_force_full = 1;
+                        g_server.staged_seq++;
+                        pthread_cond_signal(&g_server.frame_cv);
+                    } else {
+                        uint32_t sy0 = 0, sy1 = (uint32_t)height;
+                        if (surface->has_damage) {
+                            if (surface->dmg_y0 > 0) sy0 = (uint32_t)surface->dmg_y0;
+                            if (surface->dmg_y1 < height) sy1 = (uint32_t)surface->dmg_y1;
+                            if (sy0 > (uint32_t)height) sy0 = (uint32_t)height;
+                            if (sy1 > (uint32_t)height) sy1 = (uint32_t)height;
+                        }
+                        uint32_t dy0 = sy1, dy1 = sy0;
+                        for (uint32_t y = sy0; y < sy1; y++) {
+                            if (memcmp(pixels + (size_t)y * (size_t)stride,
+                                       g_server.staged_buf + (size_t)y * (size_t)stride,
+                                       (size_t)stride) != 0) {
+                                dy0 = y;
+                                break;
+                            }
+                        }
+                        if (dy0 < sy1) {
+                            for (uint32_t y = sy1; y > dy0; y--) {
+                                if (memcmp(pixels + (size_t)(y - 1) * (size_t)stride,
+                                           g_server.staged_buf + (size_t)(y - 1) * (size_t)stride,
+                                           (size_t)stride) != 0) {
+                                    dy1 = y;
+                                    break;
+                                }
+                            }
+                        }
+                        if (dy0 < dy1) {
+                            memcpy(g_server.staged_buf + (size_t)dy0 * (size_t)stride,
+                                   pixels + (size_t)dy0 * (size_t)stride,
+                                   (size_t)(dy1 - dy0) * (size_t)stride);
+                            if (g_server.staged_dirty_y0 >= g_server.staged_dirty_y1) {
+                                g_server.staged_dirty_y0 = dy0;
+                                g_server.staged_dirty_y1 = dy1;
+                            } else {
+                                if (dy0 < g_server.staged_dirty_y0) g_server.staged_dirty_y0 = dy0;
+                                if (dy1 > g_server.staged_dirty_y1) g_server.staged_dirty_y1 = dy1;
+                            }
+                            g_server.staged_seq++;
+                            pthread_cond_signal(&g_server.frame_cv);
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&g_server.frame_mtx);
             }
+            surface->has_damage = 0;
+            surface->dmg_y0 = 0;
+            surface->dmg_y1 = 0;
 
             wl_shm_buffer_end_access(shm);
             wl_buffer_send_release(surface->current_buffer);
@@ -633,6 +905,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
                 free(cb);
             }
             wl_list_init(&surface->frame_callbacks);
+            wl_display_flush_clients(g_server.display);
 
             if (g_server.max_frames > 0 && g_server.frame_count >= g_server.max_frames) {
                 fprintf(stderr, "HD_COMPOSITOR_SUCCESS: Reached target %d frames, terminating display loop.\n",
@@ -653,7 +926,9 @@ static void surface_set_buffer_scale(struct wl_client *client, struct wl_resourc
 
 static void surface_damage_buffer(struct wl_client *client, struct wl_resource *resource,
                                   int32_t x, int32_t y, int32_t width, int32_t height) {
-    (void)client; (void)resource; (void)x; (void)y; (void)width; (void)height;
+    (void)client; (void)x; (void)width;
+    struct hd_surface *surface = wl_resource_get_user_data(resource);
+    record_surface_damage(surface, y, height);
 }
 
 static void surface_offset(struct wl_client *client, struct wl_resource *resource, int32_t x, int32_t y) {
@@ -1171,6 +1446,19 @@ static void relative_pointer_manager_bind(struct wl_client *client, void *data, 
 }
 
 /* === Signal and timeout handling === */
+/* kill -USR1 <pid>: dump the latest frame to /data/storage/el2/base/files/steam/tmp/hd_dump.ppm (atomic rename). */
+static int on_dump_signal(int signo, void *data) {
+    (void)signo;
+    (void)data;
+    pthread_mutex_lock(&g_server.frame_mtx);
+    if (g_server.staged_buf && g_server.staged_w && g_server.staged_h) {
+        dump_ppm("/data/storage/el2/base/files/steam/tmp/hd_dump.ppm", (int)g_server.staged_w, (int)g_server.staged_h,
+                 (int)g_server.staged_stride, g_server.staged_fmt, g_server.staged_buf);
+    }
+    pthread_mutex_unlock(&g_server.frame_mtx);
+    return 0;
+}
+
 static void on_timeout(int sig) {
     (void)sig;
     fprintf(stderr, "HD_COMPOSITOR_TIMEOUT: Exceeded timeout without receiving target frames!\n");
@@ -1179,6 +1467,8 @@ static void on_timeout(int sig) {
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    pthread_mutex_init(&g_server.frame_mtx, NULL);
+    pthread_cond_init(&g_server.frame_cv, NULL);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--socket") && i + 1 < argc) {
             g_server.socket_name = argv[++i];
@@ -1216,7 +1506,18 @@ int main(int argc, char **argv) {
                 }
                 g_server.tcp_sink_port = atoi(colon + 1);
             }
-            ensure_tcp_sink();
+        }
+    }
+
+    /* Block before any thread starts so SIGUSR1 only ever reaches the event loop's signalfd. */
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+
+    if (g_server.tcp_sink_port > 0) {
+        if (pthread_create(&g_server.tcp_thread, NULL, tcp_sender_thread_func, NULL) == 0) {
+            g_server.tcp_thread_started = 1;
         }
     }
 
@@ -1231,6 +1532,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_server.loop = wl_display_get_event_loop(g_server.display);
+    if (!wl_event_loop_add_signal(g_server.loop, SIGUSR1, on_dump_signal, NULL)) {
+        fprintf(stderr, "HD_COMPOSITOR_WARN: SIGUSR1 frame dump unavailable\n");
+    }
 
     if (g_server.input_port > 0) {
         int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1311,7 +1615,19 @@ int main(int argc, char **argv) {
             g_server.socket_name, g_server.timeout_sec, g_server.max_frames);
     fflush(stderr);
 
+    raise_thread_qos("main");
     wl_display_run(g_server.display);
+
+    if (g_server.tcp_thread_started) {
+        pthread_mutex_lock(&g_server.frame_mtx);
+        g_server.sender_stop = 1;
+        pthread_cond_broadcast(&g_server.frame_cv);
+        pthread_mutex_unlock(&g_server.frame_mtx);
+        pthread_join(g_server.tcp_thread, NULL);
+        g_server.tcp_thread_started = 0;
+    }
+    free(g_server.staged_buf);
+    g_server.staged_buf = NULL;
 
     if (g_server.tcp_fd >= 0) {
         close(g_server.tcp_fd);
@@ -1319,5 +1635,7 @@ int main(int argc, char **argv) {
     }
 
     wl_display_destroy(g_server.display);
+    pthread_cond_destroy(&g_server.frame_cv);
+    pthread_mutex_destroy(&g_server.frame_mtx);
     return (g_server.frame_count >= g_server.max_frames) ? 0 : 2;
 }

@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <time.h>
+#include <poll.h>
 #include <pthread.h>
 #include <errno.h>
 #include <stddef.h>
@@ -26,6 +27,7 @@
 #include <hilog/log.h>
 #include <native_window/external_window.h>
 #include <native_buffer/native_buffer.h>
+#include <qos/qos.h>
 
 #include "wayland-server.h"
 #include "xdg-shell-server-protocol.h"
@@ -46,6 +48,7 @@ struct hd_server {
     struct wl_event_loop *loop;
     pthread_t thread;
     pthread_t tcp_thread;
+    pthread_t present_thread;
     pthread_t input_thread;
     bool running;
 
@@ -810,17 +813,196 @@ static int abs_socket_callback(int fd, uint32_t mask, void *data) {
 }
 
 /* === TCP Frame Receiver (for HiShell / external processes) === */
-struct __attribute__((packed)) hd_net_frame_header {
-    uint32_t magic;      // 0x48444652 ('HDFR')
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride;
-    uint32_t format;
-    uint32_t data_len;
+static uint64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static int read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+/*
+ * Latest frame, converted to RGBA8888. The receiver thread fills it and ACKs straight away;
+ * the presenter thread copies it to the window. Waiting for a free window buffer (VSync) must
+ * never delay the socket, otherwise every stage is serialised and 1080p caps out near 30 FPS.
+ */
+static struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    uint8_t *rgba;
+    size_t cap;
+    uint32_t w;
+    uint32_t h;
+    uint64_t seq;
+} g_shadow = {
+    .mtx = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
 };
+
+static void raise_thread_qos(const char *name) {
+    int rc = OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
+    if (rc != 0) LOGW("%{public}s: OH_QoS_SetThreadQoS failed rc=%{public}d", name, rc);
+}
+
+static void wait_and_close_fence(int fence_fd) {
+    if (fence_fd < 0) return;
+    struct pollfd pfd = { .fd = fence_fd, .events = POLLIN };
+    while (poll(&pfd, 1, 50) < 0 && errno == EINTR) {
+    }
+    close(fence_fd);
+}
+
+static void apply_window_geometry(OHNativeWindow *win, uint32_t width, uint32_t height) {
+    OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, (int)width, (int)height);
+    OH_NativeWindow_NativeWindowHandleOpt(win, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
+    OH_NativeWindow_NativeWindowHandleOpt(win, SET_TIMEOUT, 50);
+    g_server.buf_w = (int)width;
+    g_server.buf_h = (int)height;
+}
+
+/* Copies the shadow frame into one window buffer. Returns the shadow seq shown, or 0 on failure. */
+static uint64_t present_shadow_locked(OHNativeWindow *win, uint32_t width, uint32_t height, uint64_t timing[3]) {
+    if (g_server.buf_w != (int)width || g_server.buf_h != (int)height) {
+        apply_window_geometry(win, width, height);
+        LOGI("present: updated window geometry to %{public}ux%{public}u", width, height);
+    }
+
+    uint64_t t0 = now_us();
+    OHNativeWindowBuffer *nw_buf = NULL;
+    int fence_fd = -1;
+    int32_t rc = OH_NativeWindow_NativeWindowRequestBuffer(win, &nw_buf, &fence_fd);
+    if (rc != 0 || !nw_buf) {
+        if (fence_fd >= 0) close(fence_fd);
+        return 0;
+    }
+    wait_and_close_fence(fence_fd);
+    uint64_t t1 = now_us();
+
+    BufferHandle *h = OH_NativeWindow_GetBufferHandleFromNative(nw_buf);
+    if (!h || h->width != (int)width || h->height != (int)height || h->stride <= 0) {
+        LOGW("present: buffer geometry mismatch (got %{public}dx%{public}d, want %{public}ux%{public}u)",
+             h ? h->width : -1, h ? h->height : -1, width, height);
+        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
+        apply_window_geometry(win, width, height);
+        return 0;
+    }
+
+    size_t bytes = (h->size > 0) ? (size_t)h->size : (size_t)h->stride * (size_t)h->height;
+    void *dst = h->virAddr;
+    bool mapped = false;
+    if (!dst && h->fd >= 0) {
+        dst = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, 0);
+        if (dst == MAP_FAILED) dst = NULL;
+        mapped = (dst != NULL);
+    }
+    if (!dst) {
+        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
+        return 0;
+    }
+
+    size_t src_stride = (size_t)width * 4u;
+    uint32_t copy_h = height;
+    uint32_t max_dst_rows = (uint32_t)(bytes / (size_t)h->stride);
+    if (max_dst_rows < copy_h) copy_h = max_dst_rows;
+
+    uint64_t shown = 0;
+    pthread_mutex_lock(&g_shadow.mtx);
+    if (g_shadow.rgba && g_shadow.w == width && g_shadow.h == height) {
+        if ((size_t)h->stride == src_stride) {
+            memcpy(dst, g_shadow.rgba, (size_t)copy_h * src_stride);
+        } else {
+            size_t row_bytes = src_stride < (size_t)h->stride ? src_stride : (size_t)h->stride;
+            for (uint32_t y = 0; y < copy_h; y++) {
+                memcpy((uint8_t *)dst + (size_t)y * (size_t)h->stride,
+                       g_shadow.rgba + (size_t)y * src_stride, row_bytes);
+            }
+        }
+        shown = g_shadow.seq;
+    }
+    pthread_mutex_unlock(&g_shadow.mtx);
+    if (mapped) munmap(dst, bytes);
+    uint64_t t2 = now_us();
+
+    if (shown == 0) {
+        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
+        return 0;
+    }
+    Region region = { .rects = NULL, .rectNumber = 0 };
+    OH_NativeWindow_NativeWindowFlushBuffer(win, nw_buf, -1, region);
+    timing[0] = t1 - t0;
+    timing[1] = t2 - t1;
+    timing[2] = now_us() - t2;
+    return shown;
+}
+
+static void *present_thread_func(void *arg) {
+    (void)arg;
+    raise_thread_qos("present");
+    uint64_t shown_seq = 0;
+    uint64_t stat_t0 = now_us();
+    uint32_t stat_frames = 0;
+    uint64_t stat_sum[3] = { 0, 0, 0 };
+
+    while (g_server.running) {
+        pthread_mutex_lock(&g_shadow.mtx);
+        while (g_server.running && g_shadow.seq == shown_seq) {
+            pthread_cond_wait(&g_shadow.cv, &g_shadow.mtx);
+        }
+        uint32_t width = g_shadow.w;
+        uint32_t height = g_shadow.h;
+        pthread_mutex_unlock(&g_shadow.mtx);
+        if (!g_server.running) break;
+
+        uint64_t timing[3] = { 0, 0, 0 };
+        uint64_t shown = 0;
+        pthread_mutex_lock(&g_server.window_mutex);
+        bool have_window = (g_server.window != NULL);
+        if (have_window && width > 0 && height > 0) {
+            shown = present_shadow_locked(g_server.window, width, height, timing);
+        }
+        pthread_mutex_unlock(&g_server.window_mutex);
+        if (shown == 0) {
+            usleep(have_window ? 4000 : 30000); /* retry the same frame */
+            continue;
+        }
+        shown_seq = shown;
+        g_server.frame_count++;
+        g_server.last_width = (int)width;
+        g_server.last_height = (int)height;
+
+        stat_frames++;
+        for (int i = 0; i < 3; i++) stat_sum[i] += timing[i];
+        uint64_t now = now_us();
+        if (now - stat_t0 >= 5000000ull) {
+            LOGI("present: %{public}.1f fps req=%{public}lluus copy=%{public}lluus flush=%{public}lluus",
+                 (double)stat_frames * 1e6 / (double)(now - stat_t0),
+                 (unsigned long long)(stat_sum[0] / stat_frames),
+                 (unsigned long long)(stat_sum[1] / stat_frames),
+                 (unsigned long long)(stat_sum[2] / stat_frames));
+            stat_t0 = now;
+            stat_frames = 0;
+            stat_sum[0] = stat_sum[1] = stat_sum[2] = 0;
+        }
+    }
+    return NULL;
+}
 
 static void *tcp_receiver_thread_func(void *arg) {
     (void)arg;
+    raise_thread_qos("tcp_receiver");
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         LOGE("tcp_receiver socket failed: %{public}s", strerror(errno));
@@ -828,6 +1010,9 @@ static void *tcp_receiver_thread_func(void *arg) {
     }
     int opt = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    /* Inherited by accepted sockets; must be set before listen() for the window scale to match. */
+    int rcvbuf = 16 * 1024 * 1024;
+    setsockopt(listen_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
     struct sockaddr_in sin;
     memset(&sin, 0, sizeof(sin));
@@ -848,8 +1033,8 @@ static void *tcp_receiver_thread_func(void *arg) {
     g_server.tcp_listen_fd = listen_fd;
     LOGI("tcp_receiver listening on 127.0.0.1:8345");
 
-    uint8_t *frame_buf = NULL;
-    size_t frame_buf_cap = 0;
+    uint8_t *rx_buf = NULL;
+    size_t rx_cap = 0;
 
     while (g_server.running) {
         struct sockaddr_in caddr;
@@ -863,94 +1048,107 @@ static void *tcp_receiver_thread_func(void *arg) {
              inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port));
         int nodelay = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        int rcvbuf = 16 * 1024 * 1024;
-        setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         g_server.client_count++;
 
-        while (g_server.running) {
-            struct hd_net_frame_header hdr;
-            size_t total = 0;
-            while (total < sizeof(hdr)) {
-                ssize_t n = read(client_fd, ((char *)&hdr) + total, sizeof(hdr) - total);
-                if (n <= 0) goto client_done;
-                total += n;
-            }
+        uint32_t rx_count = 0;
+        uint64_t stat_t0 = now_us();
+        uint32_t stat_frames = 0;
+        uint64_t stat_recv = 0, stat_conv = 0, stat_bytes = 0;
 
-            if (hdr.magic != 0x48444652) {
-                LOGE("tcp_receiver invalid magic 0x%{public}08x", hdr.magic);
+        while (g_server.running) {
+            uint32_t magic = 0;
+            if (read_exact(client_fd, &magic, sizeof(magic)) < 0) goto client_done;
+
+            uint64_t t0 = now_us();
+            uint32_t width = 0, height = 0, stride = 0, format = 0, y_off = 0, y_rows = 0, data_len = 0;
+            if (magic == 0x48444652u) { /* 'HDFR' legacy full-frame */
+                uint32_t fields[5];
+                if (read_exact(client_fd, fields, sizeof(fields)) < 0) goto client_done;
+                width = fields[0];
+                height = fields[1];
+                stride = fields[2];
+                format = fields[3];
+                data_len = fields[4];
+                y_off = 0;
+                y_rows = height;
+            } else if (magic == 0x48444632u) { /* 'HDF2' dirty-row band */
+                uint32_t fields[7];
+                if (read_exact(client_fd, fields, sizeof(fields)) < 0) goto client_done;
+                width = fields[0];
+                height = fields[1];
+                stride = fields[2];
+                format = fields[3];
+                y_off = fields[4];
+                y_rows = fields[5];
+                data_len = fields[6];
+            } else {
+                LOGE("tcp_receiver invalid magic 0x%{public}08x", magic);
+                break;
+            }
+            (void)format;
+            if (width == 0 || height == 0 || stride == 0 || width > 16384 || height > 16384 ||
+                data_len > 64u * 1024u * 1024u) {
+                LOGE("tcp_receiver invalid geometry %{public}ux%{public}u stride=%{public}u len=%{public}u",
+                     width, height, stride, data_len);
                 break;
             }
 
-            if (hdr.data_len > frame_buf_cap) {
-                free(frame_buf);
-                frame_buf = malloc(hdr.data_len);
-                frame_buf_cap = hdr.data_len;
+            if (data_len > rx_cap) {
+                uint8_t *nb = realloc(rx_buf, data_len);
+                if (!nb) break;
+                rx_buf = nb;
+                rx_cap = data_len;
             }
+            if (data_len > 0 && read_exact(client_fd, rx_buf, data_len) < 0) goto client_done;
+            uint64_t t1 = now_us();
 
-            total = 0;
-            while (total < hdr.data_len) {
-                ssize_t n = read(client_fd, frame_buf + total, hdr.data_len - total);
-                if (n <= 0) goto client_done;
-                total += n;
-            }
-
-            // Blit to OHNativeWindow
-            pthread_mutex_lock(&g_server.window_mutex);
-            OHNativeWindow *win = g_server.window;
-            if (win) {
-                if (g_server.buf_w != (int)hdr.width || g_server.buf_h != (int)hdr.height) {
-                    OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, (int)hdr.width, (int)hdr.height);
-                    OH_NativeWindow_NativeWindowHandleOpt(win, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
-                    g_server.buf_w = (int)hdr.width;
-                    g_server.buf_h = (int)hdr.height;
-                    LOGI("tcp_receiver: updated window geometry to %{public}ux%{public}u", hdr.width, hdr.height);
-                }
-
-                OHNativeWindowBuffer *nw_buf = NULL;
-                int fenceFd = -1;
-                int32_t rc = OH_NativeWindow_NativeWindowRequestBuffer(win, &nw_buf, &fenceFd);
-                if (rc == 0 && nw_buf) {
-                    BufferHandle *h = OH_NativeWindow_GetBufferHandleFromNative(nw_buf);
-                    if (!h || h->width <= 0 || h->height <= 0 || h->stride <= 0) {
-                        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
-                        if (fenceFd >= 0) close(fenceFd);
-                    } else if (h->width != (int)hdr.width || h->height != (int)hdr.height) {
-                        LOGW("tcp_receiver: buffer geometry mismatch (got %dx%d, want %ux%u), re-applying geometry",
-                             h->width, h->height, hdr.width, hdr.height);
-                        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
-                        if (fenceFd >= 0) close(fenceFd);
-                        OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, (int)hdr.width, (int)hdr.height);
-                        OH_NativeWindow_NativeWindowHandleOpt(win, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
-                        g_server.buf_w = (int)hdr.width;
-                        g_server.buf_h = (int)hdr.height;
-                    } else {
-                        void *dst = h->virAddr;
-                        bool mapped = false;
-                        size_t bytes = (h->size > 0) ? (size_t)h->size : (size_t)h->stride * (size_t)h->height;
-                        if (!dst && h->fd >= 0) {
-                            dst = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, 0);
-                            mapped = (dst != MAP_FAILED);
-                        }
-                        if (dst && dst != MAP_FAILED) {
-                            blit_xrgb_to_rgba_safe(frame_buf, hdr.width, hdr.height, hdr.stride, hdr.data_len,
-                                                   (uint8_t *)dst, h->width, h->height, h->stride, bytes);
-                            if (mapped) munmap(dst, bytes);
-                        }
-                        Region region = { .rects = NULL, .rectNumber = 0 };
-                        OH_NativeWindow_NativeWindowFlushBuffer(win, nw_buf, fenceFd, region);
-                        g_server.frame_count++;
-                        g_server.last_width = (int)hdr.width;
-                        g_server.last_height = (int)hdr.height;
+            size_t rgba_stride = (size_t)width * 4u;
+            size_t full_rgba_bytes = (size_t)height * rgba_stride;
+            pthread_mutex_lock(&g_shadow.mtx);
+            if (width != g_shadow.w || height != g_shadow.h || full_rgba_bytes > g_shadow.cap) {
+                if (full_rgba_bytes > g_shadow.cap) {
+                    uint8_t *nb = realloc(g_shadow.rgba, full_rgba_bytes);
+                    if (!nb) {
+                        pthread_mutex_unlock(&g_shadow.mtx);
+                        break;
                     }
-                } else {
-                    if (fenceFd >= 0) close(fenceFd);
+                    g_shadow.rgba = nb;
+                    g_shadow.cap = full_rgba_bytes;
                 }
+                memset(g_shadow.rgba, 0, full_rgba_bytes);
+                g_shadow.w = width;
+                g_shadow.h = height;
             }
-            pthread_mutex_unlock(&g_server.window_mutex);
+            if (y_off < height && y_rows > 0) {
+                uint32_t clamped_rows = y_rows;
+                if (clamped_rows > height - y_off) clamped_rows = height - y_off;
+                blit_xrgb_to_rgba_safe(rx_buf, width, clamped_rows, stride, data_len,
+                                       g_shadow.rgba + (size_t)y_off * rgba_stride,
+                                       (int)width, (int)clamped_rows, (int)rgba_stride,
+                                       (size_t)clamped_rows * rgba_stride);
+            }
+            g_shadow.seq++;
+            pthread_cond_signal(&g_shadow.cv);
+            pthread_mutex_unlock(&g_shadow.mtx);
+            uint64_t t2 = now_us();
 
-            // Send ACK back
-            uint32_t ack = g_server.frame_count;
-            write(client_fd, &ack, sizeof(ack));
+            uint32_t ack = ++rx_count;
+            if (write(client_fd, &ack, sizeof(ack)) != (ssize_t)sizeof(ack)) goto client_done;
+
+            stat_frames++;
+            stat_recv += t1 - t0;
+            stat_conv += t2 - t1;
+            stat_bytes += data_len;
+            if (t2 - stat_t0 >= 5000000ull) {
+                LOGI("tcp_rx: %{public}.1f fps recv=%{public}lluus conv=%{public}lluus avg=%{public}lluKB",
+                     (double)stat_frames * 1e6 / (double)(t2 - stat_t0),
+                     (unsigned long long)(stat_recv / stat_frames),
+                     (unsigned long long)(stat_conv / stat_frames),
+                     (unsigned long long)(stat_bytes / stat_frames / 1024));
+                stat_t0 = t2;
+                stat_frames = 0;
+                stat_recv = stat_conv = stat_bytes = 0;
+            }
         }
 
 client_done:
@@ -959,7 +1157,7 @@ client_done:
         if (g_server.client_count > 0) g_server.client_count--;
     }
 
-    free(frame_buf);
+    free(rx_buf);
     close(listen_fd);
     g_server.tcp_listen_fd = -1;
     return NULL;
@@ -1106,6 +1304,7 @@ int hd_compositor_start(const char *files_dir, const char *socket_name, const ch
         return -1;
     }
 
+    pthread_create(&g_server.present_thread, NULL, present_thread_func, NULL);
     pthread_create(&g_server.tcp_thread, NULL, tcp_receiver_thread_func, NULL);
     pthread_create(&g_server.input_thread, NULL, input_server_thread_func, NULL);
 
@@ -1134,6 +1333,10 @@ void hd_compositor_stop(void) {
         g_server.input_listen_fd = -1;
     }
     pthread_join(g_server.tcp_thread, NULL);
+    pthread_mutex_lock(&g_shadow.mtx);
+    pthread_cond_broadcast(&g_shadow.cv);
+    pthread_mutex_unlock(&g_shadow.mtx);
+    pthread_join(g_server.present_thread, NULL);
     pthread_join(g_server.input_thread, NULL);
 
     pthread_join(g_server.thread, NULL);
@@ -1170,6 +1373,15 @@ void hd_compositor_set_window(OHNativeWindow *window) {
     g_server.buf_h = 0;
     LOGI("hd_compositor_set_window: %{public}p", window);
     pthread_mutex_unlock(&g_server.window_mutex);
+    if (window) {
+        /* A fresh window has no content: show the last frame again instead of waiting for new damage. */
+        pthread_mutex_lock(&g_shadow.mtx);
+        if (g_shadow.rgba) {
+            g_shadow.seq++;
+            pthread_cond_signal(&g_shadow.cv);
+        }
+        pthread_mutex_unlock(&g_shadow.mtx);
+    }
 }
 
 void hd_compositor_get_stats(hd_compositor_stats_t *stats) {

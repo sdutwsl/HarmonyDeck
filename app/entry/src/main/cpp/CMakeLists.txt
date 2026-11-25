@@ -28,5 +28,6 @@ target_link_libraries(harmonydeck PUBLIC
     libace_napi.z.so
     libhilog_ndk.z.so
     libnative_window.so
+    libqos.so
     vulkan
 )

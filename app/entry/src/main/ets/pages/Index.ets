@@ -233,7 +233,11 @@ struct Index {
 
     this.statsTimer = setInterval(() => {
       try {
-        this.stats = native.getCompositorStats();
+        // @State writes re-render the whole page; with the HUD closed only geometry matters.
+        const next = native.getCompositorStats();
+        if (this.showHud || next.lastWidth !== this.stats.lastWidth || next.lastHeight !== this.stats.lastHeight) {
+          this.stats = next;
+        }
       } catch (e) {
         // ignore
       }
@@ -392,7 +396,7 @@ struct Index {
           .padding(10)
           .hitTestBehavior(HitTestMode.Transparent)
         } else {
-          Button(`HUD ${this.stats.lastWidth}x${this.stats.lastHeight} #${this.stats.frameCount}`)
+          Button(`HUD ${this.stats.lastWidth}x${this.stats.lastHeight}`)
             .fontSize(10)
             .height(22)
             .margin({ top: 6, left: 6 })
