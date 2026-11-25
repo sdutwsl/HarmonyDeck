@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 
 #include <hilog/log.h>
@@ -49,6 +50,9 @@ struct hd_server {
     struct wl_event_source *abs_source;
 
     pthread_mutex_t window_mutex;
+    pthread_mutex_t input_mutex;
+    int input_fd;
+    time_t last_input_retry;
     OHNativeWindow *window;
     int buf_w;
     int buf_h;
@@ -95,6 +99,8 @@ static struct hd_server g_server = {
     .running = false,
     .abs_fd = -1,
     .abs_source = NULL,
+    .input_fd = -1,
+    .last_input_retry = 0,
     .window = NULL,
     .buf_w = 0,
     .buf_h = 0,
@@ -931,6 +937,9 @@ int hd_compositor_start(const char *files_dir, const char *socket_name, const ch
 
     signal(SIGPIPE, SIG_IGN);
     pthread_mutex_init(&g_server.window_mutex, NULL);
+    pthread_mutex_init(&g_server.input_mutex, NULL);
+    g_server.input_fd = -1;
+    g_server.last_input_retry = 0;
 
     g_server.display = wl_display_create();
     if (!g_server.display) {
@@ -1040,6 +1049,13 @@ void hd_compositor_stop(void) {
         g_server.display = NULL;
     }
 
+    pthread_mutex_lock(&g_server.input_mutex);
+    if (g_server.input_fd >= 0) {
+        close(g_server.input_fd);
+        g_server.input_fd = -1;
+    }
+    pthread_mutex_unlock(&g_server.input_mutex);
+    pthread_mutex_destroy(&g_server.input_mutex);
     pthread_mutex_destroy(&g_server.window_mutex);
     LOGI("hd_compositor stopped");
 }
@@ -1062,4 +1078,55 @@ void hd_compositor_get_stats(hd_compositor_stats_t *stats) {
     stats->client_count = g_server.client_count;
     strncpy(stats->socket_path, g_server.socket_path, sizeof(stats->socket_path) - 1);
     strncpy(stats->abstract_name, g_server.abstract_name, sizeof(stats->abstract_name) - 1);
+}
+
+struct __attribute__((packed)) hd_input_pkt {
+    uint32_t magic;
+    uint32_t type;
+    int32_t  a;
+    int32_t  b;
+};
+
+void hd_compositor_send_input(uint32_t type, int32_t a, int32_t b) {
+    if (!g_server.running) return;
+    struct hd_input_pkt pkt = {
+        .magic = 0x4844494Eu,
+        .type = type,
+        .a = a,
+        .b = b,
+    };
+
+    pthread_mutex_lock(&g_server.input_mutex);
+    if (g_server.input_fd < 0) {
+        time_t now = time(NULL);
+        if (now - g_server.last_input_retry >= 1) {
+            g_server.last_input_retry = now;
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd >= 0) {
+                int nodelay = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                struct sockaddr_in sin;
+                memset(&sin, 0, sizeof(sin));
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = inet_addr("127.0.0.1");
+                sin.sin_port = htons(8346);
+                if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+                    g_server.input_fd = fd;
+                    LOGI("input_bridge connected to 127.0.0.1:8346");
+                } else {
+                    close(fd);
+                }
+            }
+        }
+    }
+    if (g_server.input_fd >= 0) {
+        ssize_t n = send(g_server.input_fd, &pkt, sizeof(pkt), MSG_NOSIGNAL);
+        if (n != (ssize_t)sizeof(pkt)) {
+            close(g_server.input_fd);
+            g_server.input_fd = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_server.input_mutex);
 }

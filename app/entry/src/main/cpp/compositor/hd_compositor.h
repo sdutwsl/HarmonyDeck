@@ -44,6 +44,12 @@ void hd_compositor_set_window(OHNativeWindow *window);
  */
 void hd_compositor_get_stats(hd_compositor_stats_t *stats);
 
+/**
+ * Forward a pointer/keyboard input event to the standalone Wayland compositor (TCP 127.0.0.1:8346).
+ * type: 1=pointer_move (norm 0..10000), 2=pointer_button (linux btn, state), 3=axis, 4=key (evdev, state)
+ */
+void hd_compositor_send_input(uint32_t type, int32_t a, int32_t b);
+
 #ifdef __cplusplus
 }
 #endif

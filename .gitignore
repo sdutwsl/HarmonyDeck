@@ -51,3 +51,13 @@ probes/hd_audio_server
 artifacts/wine-ohos/*.so*
 artifacts/wine-ohos/*.patched
 artifacts/wine-ohos/*.sym
+
+# M4 Steam rootfs, downloaded client payload & Python caches
+artifacts/steam-ohos/steam_root/
+artifacts/steam-ohos/sysroot/
+artifacts/steam-ohos/sysroot_noble/
+__pycache__/
+*.pyc
+probes/test_dl_load
+probes/test_mmap_exec
+probes/test_sigsys

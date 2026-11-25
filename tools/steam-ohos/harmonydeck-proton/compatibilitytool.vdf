@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+	"compat_tools"
+	{
+		"harmonydeck_proton"
+		{
+			"install_path" "."
+			"display_name" "HarmonyDeck Proton (FEX + Wine 9.0 + DXVK)"
+			"from_oslist" "windows"
+			"to_oslist" "linux"
+		}
+	}
+}

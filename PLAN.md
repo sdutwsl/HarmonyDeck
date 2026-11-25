@@ -2,7 +2,7 @@
 
 > **目标**：把 DroidDeck 的核心能力带到原生鸿蒙 PC（华为 MateBook Pro HAD-W32，HarmonyOS API 24，麒麟 X90），支持 Steam 登录、浏览库和下载安装、Windows x86-64 游戏启动与退出、基础运行状态管理，以及画面、音频、键鼠和手柄。
 > **方向（用户定）**：**迁移 DroidDeck**，WineHua 作参考。
-> **当前进度**　M1、M2 及 M3 全部 4 个阶段（D3D11 基础管线与呈现、3D 着色器与图元光栅化、Wine WASAPI 至原生 OHAudio 桥接、交互式 3D 立方体综合应用）已全部跑通并通过真机验证。FEX (arm64 musl) 翻译执行 x86_64 Wine 9.0 并载入 DXVK 2.3，在 Maleoon 916 上成功光栅化呈现动态旋转的 3D 六面彩色立方体；通过 ALSA shim 与 UDS 桥接至 OpenHarmony 原生 `hd_audio_server`（调用 OHAudio `OH_AudioRenderer`）输出 48kHz 立体声音频；支持键盘（WASD/方向键旋转、空格键和弦音效推进）与鼠标点击拖拽交互；综合测试脚本 `test-m3-stage4.sh` 全流程自动化验证通过（返回码 42，抓图 `d3d11_cube_frame.png` 像素几何与三色桶指标完全吻合）。下一步推进 M4（原生 ARM64 Steam 与 Proton 运行时集成）。
+> **当前进度**　M1、M2、M3 全部 4 个阶段已通过真机验证；**M4 原生 ARM64 Steam 核心链路已打通**：Valve 原生 ARM64 Linux Steam（`steamrtarm64/steam` + `steamwebhelper` CEF）已在 MateBook Pro 上经轻量化 ARM64 glibc sysroot + `libohos_steam_preload.so` + `Xwayland` + `hd_compositor` 成功运行并渲染 1280×720 Big Picture（`-gamepadui`）在线扫码登录页；画面通过 TCP `8345` 实时推送至 HarmonyDeck HAP `<XComponent>` 真机屏幕上显，鼠标/触控/键盘事件通过 TCP `8346` + `wl_seat`/`XKB_V1` 交互式注入验证通过（实测向 Steam 登录框实时点击并键入账号与密码）；自定义兼容工具 `harmonydeck_proton` 已被 Steam 正式识别并设为 AppID 0 默认工具，且从 glibc+preload 污染环境经 `harmonydeck-proton/proton waitforexitandrun` 拉起 musl `FEX` + x86_64 Wine 9.0 + DXVK + Venus + OHAudio 运行 3D 立方体实测返回 42。待用户扫码登录后继续完成真机 Steam 库浏览与库内游戏启动验收。
 
 ---
 
@@ -62,6 +62,17 @@
   - 独立 C 探针 `probes/ohaudio_beep.c` 经鸿蒙 NDK 编译并签名，在 HAD-W32 HiShell 域直接调用 `/system/lib64/ndk/libohaudio.so`。
   - 成功创建 `AUDIOSTREAM_TYPE_RENDERER`（48000Hz 立体声 16bit PCM，GAME 场景），平稳播放 2 秒 440Hz 正弦波测试音；系统 `hilog` 确认音频流成功接入 `audio_server/HpaeSinkOutputNode` 主扬声器 sink，返回 42。
 
+### 原生 ARM64 Steam 与 Proton 兼容层真机验证（`tools/steam-ohos/`、`artifacts/steam-ohos/`）
+- **原生 ARM64 Steam 大屏渲染（M4 阶段 1）**：
+  - 使用 `tools/steam-ohos/download_arm64_steam.py` 拉取 Valve `steam_client_steamdeck_publicbeta_linuxarm64`（`steamrtarm64/steam` + `steamwebhelper`），配合 `patch_ld_so.py`、`patch_libc_so.py` 与 `ohos_preload.c`（含 System V IPC、`/proc/comm`、本地回环 `lsof` 端口查询拦截以通过 `WebUITransport` WebSocket 校验、glibc→musl 子进程 `LD_PRELOAD`/`LD_LIBRARY_PATH` 隔离）。
+  - 在 MateBook Pro 上经 `hd_compositor` + `Xwayland` 成功渲染 1280×720 Steam Big Picture（`-gamepadui`）登录页，在线获取 Steam 手机扫码二维码，接入鸿蒙系统字体 `HarmonyOS_Sans_SC.ttf` 与 `Asia/Shanghai` 时区，存档校验截图 `artifacts/steam-ohos/steam_gamepadui_signin.png`。
+- **HarmonyDeck Proton 兼容层（M4 阶段 2）**：
+  - 新增 `tools/steam-ohos/harmonydeck-proton/`（`compatibilitytool.vdf`、`toolmanifest.vdf`、`proton`）与 `configure_steam_compat.py`；Steam 真机日志 `compat_log.txt` 确认：`Mapping AppID 0 to tool "harmonydeck_proton" with priority 75`、`Registering tool harmonydeck_proton`、`Loaded manifest for tool harmonydeck_proton`。
+  - 端到端验证从 ARM64 glibc + `libohos_steam_preload.so` 污染环境执行 `harmonydeck-proton/proton waitforexitandrun pe_d3d11_audio_cube.exe`，成功跨越 glibc→musl 边界拉起 `FEX` + x86_64 Wine 9.0 + DXVK + Venus (Maleoon 916) + `hd_audio_server`，渲染 21 帧 3D 彩色立方体（`artifacts/steam-ohos/proton_fex_d3d11_cube.png`），写入 OHAudio 音频流，干净退出返回 42。
+- **HAP 真机屏幕上显与交互输入闭环（M4 阶段 3）**：
+  - 升级 `artifacts/wine-ohos/hd_compositor.c`（原子写帧、自动重连 TCP `8345` 推帧、`wl_seat` 指针+键盘与 `XKB_V1` 键映射、TCP `8346` 输入接收）及 HarmonyDeck HAP（`app/entry/src/main/ets/pages/Index.ets` 与 NAPI 输入桥接）。
+  - 真机实测：Steam 大屏 1280×720 画面实时推流至 MateBook Pro 屏幕上的 HarmonyDeck HAP `<XComponent>`（连续 ACK 290+ 帧），并通过 `127.0.0.1:8346` 注入鼠标点击与键盘键入（`harmonydeck` + `Tab` + 密码），Steam 登录框实时响应并渲染输入内容（`artifacts/steam-ohos/steam_gamepadui_interactive.png`）。
+
 ---
 
 ## 三、架构
@@ -91,7 +102,7 @@ Steam 客户端本体直接采用 Valve 官方原生 ARM64 构建，通过轻量
 | Android 启动器/UI（Kotlin ~1422 文件） | 重写为 ArkTS HAP（MVP 只迁 Steam/会话/运行时/输入子集） | 待做 |
 | proot Linux 容器 | 去掉（ARM64 glibc sysroot 独立放置；FEX 自带 RootFS 重定向） | 设计确定 |
 | FEX（x86→arm64） | **FEX 交叉编到鸿蒙 musl** | HiShell 域已通过静态/动态 x86-64 执行测试 |
-| Valve ARM64 Proton + glibc Steam | **原生 ARM64 Steam (glibc sysroot) + FEX Proton (x86_64 游戏兼容)** | 待做（采用 DroidDeck 原版架构，x86-64 Steam 仅作 VAC 兜底） |
+| Valve ARM64 Proton + glibc Steam | **原生 ARM64 Steam (glibc sysroot) + FEX Proton (x86_64 游戏兼容)** | 已跑通原生大屏渲染、交互输入与 `harmonydeck_proton` 注册及 FEX 游戏拉起（待用户登录实测 Steam 库游戏） |
 | 进程模型（fork/proot 子进程） | NCP `OH_Ability_StartNativeChildProcess` + broker 中继 | 待做（参考 WineHua） |
 | gamescope 合成器 | 进程内嵌 Wayland 合成器 + winewayland | 基础实现已跑通（hd_compositor） |
 | 音频（PulseAudio sink） | OHAudio host broker / hd_audio_server | 基础实现已跑通（M3 阶段 3/4 验证通过） |
@@ -114,7 +125,11 @@ Steam 客户端本体直接采用 Valve 官方原生 ARM64 构建，通过轻量
   - [x] **阶段 2：3D 图元与着色器管线（Triangle）**：着色器动态编译（HLSL -> DXBC -> SPIR-V）、管线状态（PSO）构建与 3D RGB 三角形重心颜色插值光栅化绘制真机验证完毕（`d3d11_triangle_rgb.png`，44,094 种插值色彩，面积精度吻合）。
   - [x] **阶段 3：音频管线（OHAudio sink）**：Wine WASAPI COM 经 ALSA shim (`libasound.so.2`) 和 UNIX socket 连通 OpenHarmony 原生 `hd_audio_server`，写入底层硬件扬声器，返回码 42。
   - [x] **阶段 4：真实 3D 游戏/应用验证**：`pe_d3d11_audio_cube.exe` 综合运行 D3D11 3D 六面彩色立方体着色与旋转、WASAPI 实时和弦音频合成及键盘鼠标交互事件响应，经 `hd_compositor` 捕获呈现画面（`d3d11_cube_frame.png`），进程干净返回 42。
-- [ ] **M4 Steam**：原生 ARM64 Steam（`steamrtarm64/steam`）在 MateBook Pro 上跑通、Wayland 大屏渲染、登录与浏览库，配置 Proton 兼容层通过 FEX 启动游戏。
+- [ ] **M4 Steam**：
+  - [x] **阶段 1：原生 ARM64 Steam 启动与大屏渲染**：`steamrtarm64/steam` + `steamwebhelper` 在 MateBook Pro 原生运行，`WebUITransport` 与在线扫码二维码正常，渲染 1280×720 `-gamepadui`。
+  - [x] **阶段 2：Proton 兼容层接入 FEX**：`harmonydeck_proton` 注册为 Steam 默认兼容工具（`compat_log.txt` 验证通过），实测从 glibc+preload 环境经 `proton waitforexitandrun` 跨边界拉起 musl FEX + Wine 9.0 + DXVK + OHAudio 返回 42。
+  - [x] **阶段 3：HAP 屏幕直显与键鼠触控交互**：HarmonyDeck HAP `<XComponent>` 通过 TCP `8345`/`8346` 实时显示 Steam 大屏并回传键鼠/触控事件（实测点击输入框并键入账号密码）。
+  - [ ] **阶段 4：登录、浏览库与库内游戏启动**：用户扫码/账密登录后验证库同步、下载安装及从 Steam UI 点击启动真实 Windows 游戏。
 - [ ] **M5 交付**：源码、安装包、已验证功能与已知问题说明。
 
 ---

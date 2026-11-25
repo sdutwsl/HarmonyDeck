@@ -4,6 +4,102 @@ import { common } from '@kit.AbilityKit';
 import native, { CompositorStats } from 'libharmonydeck.so';
 
 const DOMAIN = 0x0000;
+const HD_IN_POINTER_MOVE = 1;
+const HD_IN_POINTER_BUTTON = 2;
+const HD_IN_KEY = 4;
+const BTN_LEFT = 0x110;
+const BTN_RIGHT = 0x111;
+const BTN_MIDDLE = 0x112;
+
+function ohosKeyToLinuxEvdev(code: number): number {
+  switch (code) {
+    case 2000: return 11;  // 0
+    case 2001: return 2;   // 1
+    case 2002: return 3;   // 2
+    case 2003: return 4;   // 3
+    case 2004: return 5;   // 4
+    case 2005: return 6;   // 5
+    case 2006: return 7;   // 6
+    case 2007: return 8;   // 7
+    case 2008: return 9;   // 8
+    case 2009: return 10;  // 9
+    case 2012: return 103; // UP
+    case 2013: return 108; // DOWN
+    case 2014: return 105; // LEFT
+    case 2015: return 106; // RIGHT
+    case 2016: return 28;  // DPAD_CENTER -> ENTER
+    case 2017: return 30;  // A
+    case 2018: return 48;  // B
+    case 2019: return 46;  // C
+    case 2020: return 32;  // D
+    case 2021: return 18;  // E
+    case 2022: return 33;  // F
+    case 2023: return 34;  // G
+    case 2024: return 35;  // H
+    case 2025: return 23;  // I
+    case 2026: return 36;  // J
+    case 2027: return 37;  // K
+    case 2028: return 38;  // L
+    case 2029: return 50;  // M
+    case 2030: return 49;  // N
+    case 2031: return 24;  // O
+    case 2032: return 25;  // P
+    case 2033: return 16;  // Q
+    case 2034: return 19;  // R
+    case 2035: return 31;  // S
+    case 2036: return 20;  // T
+    case 2037: return 22;  // U
+    case 2038: return 47;  // V
+    case 2039: return 17;  // W
+    case 2040: return 45;  // X
+    case 2041: return 21;  // Y
+    case 2042: return 44;  // Z
+    case 2043: return 51;  // COMMA
+    case 2044: return 52;  // PERIOD
+    case 2045: return 56;  // ALT_LEFT
+    case 2046: return 100; // ALT_RIGHT
+    case 2047: return 42;  // SHIFT_LEFT
+    case 2048: return 54;  // SHIFT_RIGHT
+    case 2049: return 15;  // TAB
+    case 2050: return 57;  // SPACE
+    case 2054: return 28;  // ENTER
+    case 2055: return 14;  // DEL (Backspace)
+    case 2056: return 41;  // GRAVE
+    case 2057: return 12;  // MINUS
+    case 2058: return 13;  // EQUALS
+    case 2059: return 26;  // LEFT_BRACKET
+    case 2060: return 27;  // RIGHT_BRACKET
+    case 2061: return 43;  // BACKSLASH
+    case 2062: return 39;  // SEMICOLON
+    case 2063: return 40;  // APOSTROPHE
+    case 2064: return 53;  // SLASH
+    case 2068: return 104; // PAGE_UP
+    case 2069: return 109; // PAGE_DOWN
+    case 2070: return 1;   // ESCAPE
+    case 2071: return 111; // FORWARD_DEL (Delete)
+    case 2072: return 29;  // CTRL_LEFT
+    case 2073: return 97;  // CTRL_RIGHT
+    case 2074: return 58;  // CAPS_LOCK
+    case 2076: return 125; // META_LEFT
+    case 2077: return 126; // META_RIGHT
+    case 2081: return 102; // MOVE_HOME
+    case 2082: return 107; // MOVE_END
+    case 2083: return 110; // INSERT
+    case 2090: return 59;  // F1
+    case 2091: return 60;  // F2
+    case 2092: return 61;  // F3
+    case 2093: return 62;  // F4
+    case 2094: return 63;  // F5
+    case 2095: return 64;  // F6
+    case 2096: return 65;  // F7
+    case 2097: return 66;  // F8
+    case 2098: return 67;  // F9
+    case 2099: return 68;  // F10
+    case 2100: return 87;  // F11
+    case 2101: return 88;  // F12
+    default: return 0;
+  }
+}
 
 class DeckXComponentController extends XComponentController {
   onSurfaceCreated(surfaceId: string): void {
@@ -33,8 +129,8 @@ class DeckXComponentController extends XComponentController {
 @Entry
 @Component
 struct Index {
-  @State output: string = 'HarmonyDeck M3 Initializing...';
-  @State showHud: boolean = true;
+  @State output: string = 'HarmonyDeck M4 Ready';
+  @State showHud: boolean = false;
   @State stats: CompositorStats = {
     running: false,
     frameCount: 0,
@@ -46,13 +142,22 @@ struct Index {
   };
   controller: DeckXComponentController = new DeckXComponentController();
   private statsTimer: number = -1;
+  private xcWidth: number = 1280;
+  private xcHeight: number = 720;
+
+  private sendNormPointerMove(x: number, y: number): void {
+    const w = this.xcWidth > 0 ? this.xcWidth : 1280;
+    const h = this.xcHeight > 0 ? this.xcHeight : 720;
+    const nx = Math.max(0, Math.min(10000, Math.round((x / w) * 10000)));
+    const ny = Math.max(0, Math.min(10000, Math.round((y / h) * 10000)));
+    native.sendInputEvent(HD_IN_POINTER_MOVE, nx, ny);
+  }
 
   aboutToAppear(): void {
     const ctx = getContext(this) as common.UIAbilityContext;
     const filesDir = AppStorage.get<string>('filesDir') ?? ctx.filesDir;
     const libDir = AppStorage.get<string>('libDir') ?? '';
 
-    // Stage probe binaries into filesDir
     for (const name of ['hd_caps', 'hd_vkinfo', 'hd_libtest.so']) {
       try {
         const data = ctx.resourceManager.getRawFileContentSync(name);
@@ -64,7 +169,6 @@ struct Index {
       }
     }
 
-    // Start in-app Wayland compositor
     try {
       const ret = native.startCompositor(filesDir, 'wayland-0', 'harmonydeck-wayland');
       hilog.info(DOMAIN, 'HarmonyDeck', 'startCompositor returned %{public}d', ret);
@@ -72,19 +176,14 @@ struct Index {
       hilog.error(DOMAIN, 'HarmonyDeck', 'startCompositor failed: %{public}s', JSON.stringify(e));
     }
 
-    // Run probes in background after 300ms
     setTimeout(() => {
       try {
         this.output = native.runProbes(filesDir, libDir, 2);
-        for (const line of this.output.split('\n')) {
-          hilog.info(DOMAIN, 'HDPROBE', '%{public}s', line);
-        }
       } catch (e) {
         hilog.error(DOMAIN, 'HarmonyDeck', 'runProbes failed: %{public}s', JSON.stringify(e));
       }
     }, 300);
 
-    // Periodically update compositor stats
     this.statsTimer = setInterval(() => {
       try {
         this.stats = native.getCompositorStats();
@@ -108,7 +207,6 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      // Fullscreen XComponent Surface for Wine/Proton/Wayland rendering
       XComponent({
         id: 'harmonydeck_xc',
         type: XComponentType.SURFACE,
@@ -116,13 +214,52 @@ struct Index {
       })
         .width('100%')
         .height('100%')
+        .focusable(true)
+        .defaultFocus(true)
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          const w = Number(newArea.width);
+          const h = Number(newArea.height);
+          if (w > 0) this.xcWidth = w;
+          if (h > 0) this.xcHeight = h;
+        })
+        .onMouse((event: MouseEvent) => {
+          this.sendNormPointerMove(event.x, event.y);
+          let btn = BTN_LEFT;
+          if (event.button === MouseButton.Right) {
+            btn = BTN_RIGHT;
+          } else if (event.button === MouseButton.Middle) {
+            btn = BTN_MIDDLE;
+          }
+          if (event.action === MouseAction.Press) {
+            native.sendInputEvent(HD_IN_POINTER_BUTTON, btn, 1);
+          } else if (event.action === MouseAction.Release) {
+            native.sendInputEvent(HD_IN_POINTER_BUTTON, btn, 0);
+          }
+        })
+        .onTouch((event: TouchEvent) => {
+          if (event.touches.length === 0) return;
+          const t = event.touches[0];
+          this.sendNormPointerMove(t.x, t.y);
+          if (event.type === TouchType.Down) {
+            native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 1);
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 0);
+          }
+        })
+        .onKeyEvent((event: KeyEvent) => {
+          const evdev = ohosKeyToLinuxEvdev(event.keyCode);
+          if (evdev > 0) {
+            const state = event.type === KeyType.Down ? 1 : 0;
+            native.sendInputEvent(HD_IN_KEY, evdev, state);
+            event.stopPropagation();
+          }
+        })
 
-      // Overlay HUD (Semi-transparent overlay with status & probe results)
       if (this.showHud) {
         Column({ space: 8 }) {
           Row({ space: 12 }) {
-            Text('🎮 HarmonyDeck M3')
-              .fontSize(16)
+            Text('HarmonyDeck M4')
+              .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
 
@@ -159,7 +296,6 @@ struct Index {
           .backgroundColor('#CC1B2838')
           .borderRadius(6)
 
-          // Probe log excerpt
           Scroll() {
             Text(this.output)
               .fontFamily('monospace')
@@ -167,7 +303,7 @@ struct Index {
               .fontColor('#C0C0C0')
               .width('100%')
           }
-          .height(140)
+          .height(120)
           .width('100%')
           .padding(8)
           .backgroundColor('#AA0D131B')
@@ -177,12 +313,13 @@ struct Index {
         .padding(10)
         .hitTestBehavior(HitTestMode.Transparent)
       } else {
-        // Floating button to restore HUD
-        Button('Show HUD')
-          .fontSize(11)
-          .height(26)
-          .margin({ top: 10, left: 10 })
-          .backgroundColor('#CC334466')
+        Button(`HUD (${this.stats.frameCount})`)
+          .fontSize(10)
+          .height(22)
+          .margin({ top: 6, left: 6 })
+          .backgroundColor('#661B2838')
+          .fontColor('#CCCCCC')
+          .focusable(false)
           .onClick(() => {
             this.showHud = true;
           })

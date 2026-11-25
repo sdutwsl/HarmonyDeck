@@ -1,0 +1,191 @@
+#!/bin/sh
+# HarmonyDeck Steam Compatibility Tool (Native ARM64 Steam -> Musl FEX + x86_64 Wine 9.0 + DXVK 2.3 + Venus + OHAudio)
+set -u
+
+verb="${1:-}"
+[ -n "$verb" ] && shift
+
+# Sanitize glibc/Steam preload environment immediately before touching OHOS musl binaries.
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES
+unset OHOS_GLIBC_LD OHOS_PRELOAD_SO OHOS_LIBRARY_PATH OHOS_MAIN_EXE
+
+STEAM_BASE="${HD_STEAM_BASE:-/data/storage/el2/base/files/steam}"
+FEX_BASE="${HD_FEX_BASE:-/data/storage/el2/base/files/fex/m2-EQQirf}"
+FEX_BIN="${HD_FEX_BIN:-$FEX_BASE/run-GCXaZm/FEX}"
+WINELOADER="${HD_WINELOADER:-$FEX_BASE/layout/usr/lib/wine/wine64}"
+WINESERVER="${HD_WINESERVER:-$FEX_BASE/layout/usr/lib/wine/wineserver64}"
+WINEDLLPATH="${HD_WINEDLLPATH:-$FEX_BASE/rootfs/usr/lib/x86_64-linux-gnu/wine}"
+
+case "$verb" in
+    getcompatpath)
+        p="${1:-}"
+        case "$p" in
+            /*) printf 'Z:%s\n' "$(printf '%s' "$p" | tr '/' '\\')" ;;
+            *)  printf '%s\n' "$p" ;;
+        esac
+        exit 0
+        ;;
+    getnativepath)
+        p="${1:-}"
+        case "$p" in
+            Z:*|z:*) printf '%s\n' "$(printf '%s' "${p#?:}" | tr '\\' '/')" ;;
+            *)       printf '%s\n' "$p" ;;
+        esac
+        exit 0
+        ;;
+    destroyprefix)
+        if [ -n "${STEAM_COMPAT_DATA_PATH:-}" ] && [ -d "$STEAM_COMPAT_DATA_PATH/pfx" ]; then
+            rm -rf "$STEAM_COMPAT_DATA_PATH/pfx"
+        fi
+        exit 0
+        ;;
+    run|waitforexitandrun|runinprefix)
+        ;;
+    *)
+        echo "harmonydeck-proton: unknown verb '$verb'" >&2
+        exit 2
+        ;;
+esac
+
+if [ "$#" -lt 1 ]; then
+    echo "harmonydeck-proton: missing command for verb '$verb'" >&2
+    exit 2
+fi
+
+APPID="${SteamAppId:-${STEAM_COMPAT_APP_ID:-0}}"
+COMPAT_DATA="${STEAM_COMPAT_DATA_PATH:-$STEAM_BASE/compatdata/$APPID}"
+WINEPREFIX="$COMPAT_DATA/pfx"
+RUN_DIR="$COMPAT_DATA/hd_run"
+LOG_DIR="$COMPAT_DATA/logs"
+mkdir -p "$WINEPREFIX" "$RUN_DIR/data/Server" "$RUN_DIR/config" "$LOG_DIR" "$FEX_BASE/rootfs/tmp"
+
+# Record invocation for diagnostics
+{
+    echo "[$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo now)] verb=$verb appid=$APPID compat=$COMPAT_DATA cmd=$*"
+} >> "$LOG_DIR/proton_invocations.log"
+
+# Seed Wine prefix on first launch
+if [ ! -f "$WINEPREFIX/.hd_seeded" ]; then
+    cp -a "$FEX_BASE/prefix-seed/." "$WINEPREFIX/"
+    SYS32="$WINEPREFIX/drive_c/windows/system32"
+    mkdir -p "$SYS32"
+    for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
+        [ -f "$FEX_BASE/$dll" ] && cp -f "$FEX_BASE/$dll" "$SYS32/$dll"
+    done
+    [ -f "$FEX_BASE/rootfs/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3dcompiler_47.dll" ] && \
+        cp -f "$FEX_BASE/rootfs/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/d3dcompiler_47.dll" "$SYS32/d3dcompiler_47.dll"
+    [ -f "$FEX_BASE/rootfs/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/mmdevapi.dll" ] && \
+        cp -f "$FEX_BASE/rootfs/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/mmdevapi.dll" "$SYS32/mmdevapi.dll"
+    cat >> "$WINEPREFIX/user.reg" <<'REG'
+
+[Software\\Wine\\Drivers] 1700000000
+#time=1df000000000000
+"Audio"="alsa"
+"Graphics"="wayland"
+REG
+    touch "$WINEPREFIX/.hd_seeded"
+fi
+
+# Ensure shared Venus (virgl_test_server) is running
+VTEST_SOCK="${HD_VTEST_SOCKET:-$STEAM_BASE/tmp/vtest.sock}"
+VTEST_OWNED_PID=""
+if [ ! -S "$VTEST_SOCK" ]; then
+    mkdir -p "$(dirname "$VTEST_SOCK")"
+    rm -f "$VTEST_SOCK"
+    LD_LIBRARY_PATH="$FEX_BASE/virgl:/system/lib64" \
+        "$FEX_BASE/virgl/virgl_test_server" \
+        --venus --no-virgl --no-fork --multi-clients \
+        --socket-path "$VTEST_SOCK" > "$LOG_DIR/virgl.log" 2>&1 &
+    VTEST_OWNED_PID=$!
+    i=0
+    while [ "$i" -lt 30 ]; do
+        [ -S "$VTEST_SOCK" ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+fi
+ln -sf "$VTEST_SOCK" "$FEX_BASE/rootfs/tmp/vtest.sock"
+
+# Ensure shared OHAudio server (hd_audio_server) is running
+AUDIO_SOCK="${HD_AUDIO_SOCKET:-$STEAM_BASE/tmp/ohaudio.sock}"
+AUDIO_OWNED_PID=""
+if [ ! -S "$AUDIO_SOCK" ]; then
+    mkdir -p "$(dirname "$AUDIO_SOCK")"
+    rm -f "$AUDIO_SOCK"
+    "$FEX_BASE/hd_audio_server" --socket "$AUDIO_SOCK" > "$LOG_DIR/audio_server.log" 2>&1 &
+    AUDIO_OWNED_PID=$!
+    i=0
+    while [ "$i" -lt 30 ]; do
+        [ -S "$AUDIO_SOCK" ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+fi
+
+cleanup() {
+    [ -n "$AUDIO_OWNED_PID" ] && kill "$AUDIO_OWNED_PID" 2>/dev/null || true
+    [ -n "$VTEST_OWNED_PID" ] && kill "$VTEST_OWNED_PID" 2>/dev/null || true
+    [ -n "$AUDIO_OWNED_PID" ] && rm -f "$AUDIO_SOCK" 2>/dev/null || true
+    [ -n "$VTEST_OWNED_PID" ] && rm -f "$VTEST_SOCK" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# Wayland display: inherit Steam/session compositor socket
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$STEAM_BASE/wayland_run}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export DISPLAY=""
+export TMPDIR="$RUN_DIR"
+export HOME="$RUN_DIR"
+
+# FEX configuration
+export FEX_ROOTFS="$FEX_BASE/rootfs"
+export FEX_APP_DATA_LOCATION="$RUN_DIR/data/"
+export FEX_APP_CONFIG_LOCATION="$RUN_DIR/config/"
+export FEX_SERVERSOCKETPATH="hd-proton-${APPID}-$$.sock"
+export FEX_SILENTLOG=1
+export FEX_OUTPUTLOG=stderr
+export FEX_ENV="LD_PRELOAD=/lib/x86_64-linux-gnu/wine-tmpdir-probe.so"
+
+cat > "$FEX_APP_CONFIG_LOCATION/Config.json" <<JSON
+{
+  "Env": [
+    "LD_PRELOAD=/lib/x86_64-linux-gnu/wine-tmpdir-probe.so",
+    "LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu",
+    "OHAUDIO_SOCKET=$AUDIO_SOCK",
+    "VK_LOADER_LAYERS_DISABLE=~all~",
+    "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json",
+    "VN_DEBUG=vtest,no_abort",
+    "VN_PERF=no_fence_feedback,no_semaphore_feedback,no_async_queue_submit,no_cmd_batching",
+    "VTEST_SOCKET_NAME=$VTEST_SOCK",
+    "MESA_DISK_CACHE_DISABLE=true",
+    "MESA_SHADER_CACHE_DISABLE=true",
+    "WINEHUA_DXVK_RELAXED_FEATURES=1",
+    "DXVK_WINEHUA_RELAXED_FEATURES=1",
+    "DXVK_LOG_LEVEL=warn"
+  ]
+}
+JSON
+
+export WINEPREFIX WINEARCH=win64 WINESERVER WINELOADER WINEDLLPATH
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d11,dxgi,d3d10core,d3d9=n,b;d3dcompiler_47=b,n;mmdevapi=b;winealsa=b;mscoree,mshtml=}"
+export OHAUDIO_SOCKET="$AUDIO_SOCK"
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
+export VK_LOADER_LAYERS_DISABLE="~all~"
+export VN_DEBUG="${VN_DEBUG:-vtest,no_abort}"
+export VN_PERF=no_fence_feedback,no_semaphore_feedback,no_async_queue_submit,no_cmd_batching
+export VTEST_SOCKET_NAME="$VTEST_SOCK"
+export MESA_DISK_CACHE_DISABLE=true
+export MESA_SHADER_CACHE_DISABLE=true
+export WINEHUA_DXVK_RELAXED_FEATURES=1
+export DXVK_WINEHUA_RELAXED_FEATURES=1
+
+# Launch target Windows executable under FEX + Wine 9.0
+"$FEX_BIN" "$WINELOADER" "$@"
+rc=$?
+
+# Stop resident prefix services (e.g. winedevice.exe) so wineserver/FEXServer don't leak after game exit
+if [ "$verb" = "waitforexitandrun" ]; then
+    "$FEX_BIN" "$WINESERVER" -k >/dev/null 2>&1 || true
+fi
+
+exit "$rc"

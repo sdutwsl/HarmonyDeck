@@ -14,3 +14,4 @@ export const destroyRenderer: () => void;
 export const startCompositor: (filesDir: string, socketName: string, abstractName: string) => number;
 export const stopCompositor: () => void;
 export const getCompositorStats: () => CompositorStats;
+export const sendInputEvent: (type: number, a: number, b: number) => void;

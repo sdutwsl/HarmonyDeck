@@ -4,11 +4,13 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <wayland-server.h>
@@ -16,6 +18,24 @@
 #include "viewporter-server-protocol.h"
 #include "pointer-constraints-unstable-v1-server-protocol.h"
 #include "relative-pointer-unstable-v1-server-protocol.h"
+#include "keymap_xkb.h"
+
+#define HD_INPUT_MAGIC 0x4844494Eu /* 'HDIN' */
+enum hd_input_type {
+    HD_IN_POINTER_MOVE   = 1, /* a = x_norm_10000 (0..10000), b = y_norm_10000 (0..10000) */
+    HD_IN_POINTER_BUTTON = 2, /* a = linux_btn (0x110=L, 0x111=R, 0x112=M), b = state (1=down, 0=up) */
+    HD_IN_POINTER_AXIS   = 3, /* a = axis (0=vert, 1=horiz), b = value_x100 (signed) */
+    HD_IN_KEY            = 4, /* a = linux_evdev_keycode, b = state (1=down, 0=up) */
+};
+
+struct __attribute__((packed)) hd_input_event {
+    uint32_t magic;
+    uint32_t type;
+    int32_t  a;
+    int32_t  b;
+};
+
+#define MAX_SEAT_RES 16
 
 struct hd_server {
     struct wl_display *display;
@@ -23,10 +43,34 @@ struct hd_server {
     const char *socket_name;
     const char *dump_ppm_path;
     int tcp_fd;
+    char tcp_sink_host[64];
+    int tcp_sink_port;
+    time_t last_tcp_retry;
+    int input_port;
+    int input_listen_fd;
+    int input_client_fd;
+    struct wl_event_source *input_listen_src;
+    struct wl_event_source *input_client_src;
+    uint8_t input_buf[sizeof(struct hd_input_event)];
+    size_t input_buf_len;
     int max_frames;
     int timeout_sec;
     int frame_count;
     uint32_t serial;
+
+    struct wl_resource *active_surface;
+    int active_w;
+    int active_h;
+    struct wl_resource *pointers[MAX_SEAT_RES];
+    int pointer_count;
+    struct wl_resource *keyboards[MAX_SEAT_RES];
+    int keyboard_count;
+    struct wl_resource *ptr_focus_surface;
+    struct wl_resource *kbd_focus_surface;
+    double ptr_x;
+    double ptr_y;
+    uint32_t mods_depressed;
+    uint32_t mods_locked;
 };
 
 struct hd_surface {
@@ -60,33 +104,341 @@ static struct hd_server g_server = {
     .socket_name = "wayland-0",
     .dump_ppm_path = NULL,
     .tcp_fd = -1,
+    .tcp_sink_host = "",
+    .tcp_sink_port = 0,
+    .last_tcp_retry = 0,
+    .input_port = 0,
+    .input_listen_fd = -1,
+    .input_client_fd = -1,
     .max_frames = 1,
     .timeout_sec = 25,
     .frame_count = 0,
     .serial = 1,
+    .active_w = 1280,
+    .active_h = 720,
 };
 
+static uint32_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static void ensure_tcp_sink(void) {
+    if (g_server.tcp_fd >= 0 || g_server.tcp_sink_port <= 0) return;
+    time_t now = time(NULL);
+    if (now - g_server.last_tcp_retry < 1) return;
+    g_server.last_tcp_retry = now;
+
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return;
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = inet_addr(g_server.tcp_sink_host);
+    sin.sin_port = htons((uint16_t)g_server.tcp_sink_port);
+    if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        g_server.tcp_fd = s;
+        fprintf(stderr, "HD_COMPOSITOR: Connected to TCP sink %s:%d\n",
+                g_server.tcp_sink_host, g_server.tcp_sink_port);
+    } else {
+        close(s);
+    }
+}
+
+static void ensure_pointer_focus(void) {
+    struct wl_resource *target = g_server.active_surface;
+    if (g_server.ptr_focus_surface == target) return;
+
+    if (g_server.ptr_focus_surface) {
+        struct wl_client *old_c = wl_resource_get_client(g_server.ptr_focus_surface);
+        uint32_t serial = ++g_server.serial;
+        for (int i = 0; i < g_server.pointer_count; i++) {
+            if (wl_resource_get_client(g_server.pointers[i]) == old_c) {
+                wl_pointer_send_leave(g_server.pointers[i], serial, g_server.ptr_focus_surface);
+                if (wl_resource_get_version(g_server.pointers[i]) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(g_server.pointers[i]);
+            }
+        }
+    }
+    g_server.ptr_focus_surface = target;
+    if (target) {
+        struct wl_client *new_c = wl_resource_get_client(target);
+        uint32_t serial = ++g_server.serial;
+        for (int i = 0; i < g_server.pointer_count; i++) {
+            if (wl_resource_get_client(g_server.pointers[i]) == new_c) {
+                wl_pointer_send_enter(g_server.pointers[i], serial, target,
+                                      wl_fixed_from_double(g_server.ptr_x),
+                                      wl_fixed_from_double(g_server.ptr_y));
+                if (wl_resource_get_version(g_server.pointers[i]) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(g_server.pointers[i]);
+            }
+        }
+    }
+}
+
+static void send_modifiers_to_focus(void) {
+    if (!g_server.kbd_focus_surface) return;
+    struct wl_client *c = wl_resource_get_client(g_server.kbd_focus_surface);
+    uint32_t serial = ++g_server.serial;
+    for (int i = 0; i < g_server.keyboard_count; i++) {
+        if (wl_resource_get_client(g_server.keyboards[i]) == c) {
+            wl_keyboard_send_modifiers(g_server.keyboards[i], serial,
+                                       g_server.mods_depressed, 0, g_server.mods_locked, 0);
+        }
+    }
+}
+
+static void ensure_keyboard_focus(void) {
+    struct wl_resource *target = g_server.active_surface;
+    if (g_server.kbd_focus_surface == target) return;
+
+    if (g_server.kbd_focus_surface) {
+        struct wl_client *old_c = wl_resource_get_client(g_server.kbd_focus_surface);
+        uint32_t serial = ++g_server.serial;
+        for (int i = 0; i < g_server.keyboard_count; i++) {
+            if (wl_resource_get_client(g_server.keyboards[i]) == old_c) {
+                wl_keyboard_send_leave(g_server.keyboards[i], serial, g_server.kbd_focus_surface);
+            }
+        }
+    }
+    g_server.kbd_focus_surface = target;
+    if (target) {
+        struct wl_client *new_c = wl_resource_get_client(target);
+        uint32_t serial = ++g_server.serial;
+        struct wl_array keys;
+        wl_array_init(&keys);
+        for (int i = 0; i < g_server.keyboard_count; i++) {
+            if (wl_resource_get_client(g_server.keyboards[i]) == new_c) {
+                wl_keyboard_send_enter(g_server.keyboards[i], serial, target, &keys);
+            }
+        }
+        wl_array_release(&keys);
+        send_modifiers_to_focus();
+    }
+}
+
+static void dispatch_input_event(const struct hd_input_event *ev) {
+    if (!g_server.active_surface) return;
+    uint32_t ts = now_ms();
+    struct wl_client *c = wl_resource_get_client(g_server.active_surface);
+
+    if (ev->type == HD_IN_POINTER_MOVE) {
+        double nx = (double)ev->a / 10000.0;
+        double ny = (double)ev->b / 10000.0;
+        if (nx < 0.0) nx = 0.0; if (nx > 1.0) nx = 1.0;
+        if (ny < 0.0) ny = 0.0; if (ny > 1.0) ny = 1.0;
+        g_server.ptr_x = nx * (double)(g_server.active_w > 0 ? g_server.active_w : 1280);
+        g_server.ptr_y = ny * (double)(g_server.active_h > 0 ? g_server.active_h : 720);
+        ensure_pointer_focus();
+        for (int i = 0; i < g_server.pointer_count; i++) {
+            if (wl_resource_get_client(g_server.pointers[i]) == c) {
+                wl_pointer_send_motion(g_server.pointers[i], ts,
+                                       wl_fixed_from_double(g_server.ptr_x),
+                                       wl_fixed_from_double(g_server.ptr_y));
+                if (wl_resource_get_version(g_server.pointers[i]) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(g_server.pointers[i]);
+            }
+        }
+    } else if (ev->type == HD_IN_POINTER_BUTTON) {
+        ensure_pointer_focus();
+        ensure_keyboard_focus();
+        uint32_t serial = ++g_server.serial;
+        uint32_t btn = (uint32_t)ev->a;
+        uint32_t state = ev->b ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
+        for (int i = 0; i < g_server.pointer_count; i++) {
+            if (wl_resource_get_client(g_server.pointers[i]) == c) {
+                wl_pointer_send_button(g_server.pointers[i], serial, ts, btn, state);
+                if (wl_resource_get_version(g_server.pointers[i]) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(g_server.pointers[i]);
+            }
+        }
+    } else if (ev->type == HD_IN_POINTER_AXIS) {
+        ensure_pointer_focus();
+        uint32_t axis = ev->a ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL;
+        wl_fixed_t val = wl_fixed_from_double((double)ev->b / 100.0);
+        for (int i = 0; i < g_server.pointer_count; i++) {
+            if (wl_resource_get_client(g_server.pointers[i]) == c) {
+                wl_pointer_send_axis(g_server.pointers[i], ts, axis, val);
+                if (wl_resource_get_version(g_server.pointers[i]) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(g_server.pointers[i]);
+            }
+        }
+    } else if (ev->type == HD_IN_KEY) {
+        ensure_keyboard_focus();
+        uint32_t key = (uint32_t)ev->a;
+        uint32_t state = ev->b ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
+        uint32_t serial = ++g_server.serial;
+        for (int i = 0; i < g_server.keyboard_count; i++) {
+            if (wl_resource_get_client(g_server.keyboards[i]) == c) {
+                wl_keyboard_send_key(g_server.keyboards[i], serial, ts, key, state);
+            }
+        }
+        uint32_t old_dep = g_server.mods_depressed;
+        uint32_t old_lock = g_server.mods_locked;
+        uint32_t bit = 0;
+        if (key == 42 || key == 54) bit = 1u << 0;       /* Shift */
+        else if (key == 29 || key == 97) bit = 1u << 2;  /* Ctrl */
+        else if (key == 56 || key == 100) bit = 1u << 3; /* Alt */
+        else if (key == 125 || key == 126) bit = 1u << 6;/* Super */
+        if (bit) {
+            if (ev->b) g_server.mods_depressed |= bit;
+            else       g_server.mods_depressed &= ~bit;
+        }
+        if (key == 58 && ev->b) { /* CapsLock toggle */
+            g_server.mods_locked ^= (1u << 1);
+        }
+        if (g_server.mods_depressed != old_dep || g_server.mods_locked != old_lock) {
+            send_modifiers_to_focus();
+        }
+    }
+    wl_display_flush_clients(g_server.display);
+}
+
+static int on_input_client_readable(int fd, uint32_t mask, void *data) {
+    (void)data;
+    if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) goto disconnect;
+    for (;;) {
+        size_t need = sizeof(struct hd_input_event) - g_server.input_buf_len;
+        ssize_t n = recv(fd, g_server.input_buf + g_server.input_buf_len, need, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            if (errno == EINTR) continue;
+            goto disconnect;
+        }
+        if (n == 0) goto disconnect;
+        g_server.input_buf_len += (size_t)n;
+        if (g_server.input_buf_len == sizeof(struct hd_input_event)) {
+            struct hd_input_event ev;
+            memcpy(&ev, g_server.input_buf, sizeof(ev));
+            g_server.input_buf_len = 0;
+            if (ev.magic == HD_INPUT_MAGIC) {
+                dispatch_input_event(&ev);
+            }
+        }
+    }
+disconnect:
+    fprintf(stderr, "HD_COMPOSITOR: Input client disconnected\n");
+    if (g_server.input_client_src) {
+        wl_event_source_remove(g_server.input_client_src);
+        g_server.input_client_src = NULL;
+    }
+    close(g_server.input_client_fd);
+    g_server.input_client_fd = -1;
+    g_server.input_buf_len = 0;
+    return 0;
+}
+
+static int on_input_accept(int fd, uint32_t mask, void *data) {
+    (void)mask; (void)data;
+    int cfd = accept(fd, NULL, NULL);
+    if (cfd < 0) return 0;
+    int flags = fcntl(cfd, F_GETFL, 0);
+    if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+    if (g_server.input_client_fd >= 0) {
+        if (g_server.input_client_src) {
+            wl_event_source_remove(g_server.input_client_src);
+            g_server.input_client_src = NULL;
+        }
+        close(g_server.input_client_fd);
+    }
+    g_server.input_client_fd = cfd;
+    g_server.input_buf_len = 0;
+    g_server.input_client_src = wl_event_loop_add_fd(g_server.loop, cfd, WL_EVENT_READABLE,
+                                                     on_input_client_readable, NULL);
+    fprintf(stderr, "HD_COMPOSITOR: Input client connected (fd=%d)\n", cfd);
+    return 0;
+}
+
 static void dump_ppm(const char *filename, int width, int height, int stride, uint32_t format, const uint8_t *data) {
-    FILE *f = fopen(filename, "wb");
-    if (!f) {
-        fprintf(stderr, "Failed to open PPM file: %s\n", filename);
+    (void)format;
+    if (width <= 0 || height <= 0) return;
+
+    char tmp_path[1024];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", filename, (int)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        fprintf(stderr, "PPM path too long: %s\n", filename);
         return;
     }
-    fprintf(f, "P6\n%d %d\n255\n", width, height);
-    for (int y = 0; y < height; y++) {
-        const uint32_t *row = (const uint32_t *)(data + y * stride);
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        fprintf(stderr, "Failed to open temp PPM file: %s (%s)\n", tmp_path, strerror(errno));
+        return;
+    }
+
+    size_t row_bytes = (size_t)width * 3;
+    uint8_t *rgb_row = malloc(row_bytes);
+    if (!rgb_row) {
+        fclose(f);
+        unlink(tmp_path);
+        return;
+    }
+
+    int ok = (fprintf(f, "P6\n%d %d\n255\n", width, height) > 0);
+    for (int y = 0; ok && y < height; y++) {
+        const uint32_t *row = (const uint32_t *)(data + (size_t)y * (size_t)stride);
         for (int x = 0; x < width; x++) {
             uint32_t pixel = row[x];
             // Format is usually ARGB8888 or XRGB8888: 0xAARRGGBB
-            uint8_t r = (pixel >> 16) & 0xFF;
-            uint8_t g = (pixel >> 8) & 0xFF;
-            uint8_t b = pixel & 0xFF;
-            fputc(r, f);
-            fputc(g, f);
-            fputc(b, f);
+            rgb_row[x * 3 + 0] = (pixel >> 16) & 0xFF;
+            rgb_row[x * 3 + 1] = (pixel >> 8) & 0xFF;
+            rgb_row[x * 3 + 2] = pixel & 0xFF;
+        }
+        if (fwrite(rgb_row, 1, row_bytes, f) != row_bytes) {
+            ok = 0;
         }
     }
-    fclose(f);
+    free(rgb_row);
+
+    if (fflush(f) != 0 || ferror(f)) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+
+    if (!ok) {
+        fprintf(stderr, "Failed writing PPM temp file: %s\n", tmp_path);
+        unlink(tmp_path);
+        return;
+    }
+
+    if (rename(tmp_path, filename) != 0) {
+        fprintf(stderr, "Failed to atomically rename %s -> %s (%s)\n", tmp_path, filename, strerror(errno));
+        unlink(tmp_path);
+        return;
+    }
     fprintf(stderr, "HD_COMPOSITOR: Dumped %dx%d PPM to %s\n", width, height, filename);
 }
 
@@ -146,13 +498,22 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
             }
 
             g_server.frame_count++;
-            fprintf(stderr, "HD_COMPOSITOR_FRAME: #%d %dx%d stride=%d fmt=0x%08x non_zero_pixels=%u/%d\n",
-                    g_server.frame_count, width, height, stride, format, non_zero, count);
+            g_server.active_surface = resource;
+            g_server.active_w = width;
+            g_server.active_h = height;
+            if (!g_server.kbd_focus_surface) {
+                ensure_keyboard_focus();
+            }
+            if (g_server.frame_count <= 10 || g_server.frame_count % 30 == 0 || g_server.dump_ppm_path) {
+                fprintf(stderr, "HD_COMPOSITOR_FRAME: #%d %dx%d stride=%d fmt=0x%08x non_zero_pixels=%u/%d\n",
+                        g_server.frame_count, width, height, stride, format, non_zero, count);
+            }
 
             if (g_server.dump_ppm_path) {
                 dump_ppm(g_server.dump_ppm_path, width, height, stride, format, pixels);
             }
 
+            ensure_tcp_sink();
             if (g_server.tcp_fd >= 0) {
                 struct __attribute__((packed)) {
                     uint32_t magic;
@@ -163,17 +524,22 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
                     uint32_t data_len;
                 } hdr = {
                     .magic = 0x48444652,
-                    .width = width,
-                    .height = height,
-                    .stride = stride,
+                    .width = (uint32_t)width,
+                    .height = (uint32_t)height,
+                    .stride = (uint32_t)stride,
                     .format = format,
-                    .data_len = height * stride,
+                    .data_len = (uint32_t)(height * stride),
                 };
-                write(g_server.tcp_fd, &hdr, sizeof(hdr));
-                write(g_server.tcp_fd, pixels, hdr.data_len);
                 uint32_t ack = 0;
-                read(g_server.tcp_fd, &ack, sizeof(ack));
-                fprintf(stderr, "HD_COMPOSITOR: Sent frame #%d to TCP sink, ack=%u\n", g_server.frame_count, ack);
+                if (write_all(g_server.tcp_fd, &hdr, sizeof(hdr)) < 0 ||
+                    write_all(g_server.tcp_fd, pixels, hdr.data_len) < 0 ||
+                    read_all(g_server.tcp_fd, &ack, sizeof(ack)) < 0) {
+                    fprintf(stderr, "HD_COMPOSITOR_WARN: TCP sink disconnected, will retry\n");
+                    close(g_server.tcp_fd);
+                    g_server.tcp_fd = -1;
+                } else if (g_server.frame_count <= 5 || g_server.frame_count % 60 == 0) {
+                    fprintf(stderr, "HD_COMPOSITOR: Sent frame #%d to TCP sink, ack=%u\n", g_server.frame_count, ack);
+                }
             }
 
             wl_shm_buffer_end_access(shm);
@@ -182,13 +548,13 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
             // Respond to all frame callbacks
             struct hd_frame_cb *cb, *tmp;
             wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
-                wl_callback_send_done(cb->resource, 16);
+                wl_callback_send_done(cb->resource, now_ms());
                 wl_resource_destroy(cb->resource);
                 free(cb);
             }
             wl_list_init(&surface->frame_callbacks);
 
-            if (g_server.frame_count >= g_server.max_frames) {
+            if (g_server.max_frames > 0 && g_server.frame_count >= g_server.max_frames) {
                 fprintf(stderr, "HD_COMPOSITOR_SUCCESS: Reached target %d frames, terminating display loop.\n",
                         g_server.frame_count);
                 wl_display_terminate(g_server.display);
@@ -230,6 +596,9 @@ static const struct wl_surface_interface surface_implementation = {
 
 static void surface_resource_destroy(struct wl_resource *resource) {
     struct hd_surface *surface = wl_resource_get_user_data(resource);
+    if (g_server.active_surface == resource) g_server.active_surface = NULL;
+    if (g_server.ptr_focus_surface == resource) g_server.ptr_focus_surface = NULL;
+    if (g_server.kbd_focus_surface == resource) g_server.kbd_focus_surface = NULL;
     struct hd_frame_cb *cb, *tmp;
     wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
         wl_resource_destroy(cb->resource);
@@ -396,6 +765,8 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
 
     struct wl_array states;
     wl_array_init(&states);
+    uint32_t *st = wl_array_add(&states, sizeof(uint32_t));
+    if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
     xdg_toplevel_send_configure(toplevel->resource, 0, 0, &states);
     wl_array_release(&states);
 
@@ -503,23 +874,84 @@ static const struct wl_pointer_interface pointer_implementation = {
     pointer_release,
 };
 
-static void seat_get_pointer(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
-    struct wl_resource *res = wl_resource_create(client, &wl_pointer_interface, wl_resource_get_version(resource), id);
-    wl_resource_set_implementation(res, &pointer_implementation, NULL, NULL);
+static void pointer_resource_destroy(struct wl_resource *r) {
+    for (int i = 0; i < g_server.pointer_count; i++) {
+        if (g_server.pointers[i] == r) {
+            g_server.pointers[i] = g_server.pointers[--g_server.pointer_count];
+            break;
+        }
+    }
 }
 
-static void keyboard_release(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+static void seat_get_pointer(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
+    struct wl_resource *res = wl_resource_create(client, &wl_pointer_interface, wl_resource_get_version(resource), id);
+    wl_resource_set_implementation(res, &pointer_implementation, NULL, pointer_resource_destroy);
+    if (g_server.pointer_count < MAX_SEAT_RES) {
+        g_server.pointers[g_server.pointer_count++] = res;
+    }
+}
+
+static void keyboard_resource_destroy(struct wl_resource *r) {
+    for (int i = 0; i < g_server.keyboard_count; i++) {
+        if (g_server.keyboards[i] == r) {
+            g_server.keyboards[i] = g_server.keyboards[--g_server.keyboard_count];
+            break;
+        }
+    }
+}
+
+static void keyboard_release(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
 static const struct wl_keyboard_interface keyboard_implementation = {
     keyboard_release,
 };
 
+static int create_keymap_fd(size_t *out_size) {
+    size_t sz = (size_t)_tmp_keymap_xkb_len + 1;
+    int fd = -1;
+#ifdef SYS_memfd_create
+    fd = (int)syscall(SYS_memfd_create, "hd_keymap", 1 /* MFD_CLOEXEC */);
+#endif
+    if (fd < 0) {
+        const char *rdir = getenv("XDG_RUNTIME_DIR");
+        if (!rdir || !*rdir) rdir = "/tmp";
+        char tmpl[512];
+        snprintf(tmpl, sizeof(tmpl), "%s/hd_keymap_XXXXXX", rdir);
+        fd = mkstemp(tmpl);
+        if (fd >= 0) unlink(tmpl);
+    }
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)sz) < 0) { close(fd); return -1; }
+    void *m = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return -1; }
+    memcpy(m, _tmp_keymap_xkb, _tmp_keymap_xkb_len);
+    ((char *)m)[_tmp_keymap_xkb_len] = '\0';
+    munmap(m, sz);
+    *out_size = sz;
+    return fd;
+}
+
 static void seat_get_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
-    struct wl_resource *res = wl_resource_create(client, &wl_keyboard_interface, wl_resource_get_version(resource), id);
-    wl_resource_set_implementation(res, &keyboard_implementation, NULL, NULL);
+    uint32_t ver = wl_resource_get_version(resource);
+    struct wl_resource *res = wl_resource_create(client, &wl_keyboard_interface, ver, id);
+    wl_resource_set_implementation(res, &keyboard_implementation, NULL, keyboard_resource_destroy);
+    if (g_server.keyboard_count < MAX_SEAT_RES) {
+        g_server.keyboards[g_server.keyboard_count++] = res;
+    }
+    size_t ksz = 0;
+    int kfd = create_keymap_fd(&ksz);
+    if (kfd >= 0) {
+        wl_keyboard_send_keymap(res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, kfd, (uint32_t)ksz);
+        close(kfd);
+    } else {
+        wl_keyboard_send_keymap(res, WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP, 0, 0);
+    }
+    if (ver >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION) {
+        wl_keyboard_send_repeat_info(res, 35, 350);
+    }
 }
 
 static void seat_get_touch(struct wl_client *c, struct wl_resource *r, uint32_t id) { (void)c; (void)r; (void)id; }
-static void seat_release(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+static void seat_release(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
 
 static const struct wl_seat_interface seat_implementation = {
     seat_get_pointer,
@@ -532,7 +964,7 @@ static void seat_bind(struct wl_client *client, void *data, uint32_t version, ui
     (void)data;
     struct wl_resource *res = wl_resource_create(client, &wl_seat_interface, version, id);
     wl_resource_set_implementation(res, &seat_implementation, NULL, NULL);
-    wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER);
+    wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
     if (version >= 2) wl_seat_send_name(res, "seat0");
 }
 
@@ -653,6 +1085,7 @@ static void on_timeout(int sig) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--socket") && i + 1 < argc) {
             g_server.socket_name = argv[++i];
@@ -662,40 +1095,29 @@ int main(int argc, char **argv) {
             g_server.max_frames = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) {
             g_server.timeout_sec = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--input-port") && i + 1 < argc) {
+            g_server.input_port = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--tcp-sink") && i + 1 < argc) {
             const char *sink = argv[++i];
-            char host[64] = "127.0.0.1";
-            int port = 8345;
+            snprintf(g_server.tcp_sink_host, sizeof(g_server.tcp_sink_host), "127.0.0.1");
+            g_server.tcp_sink_port = 8345;
             const char *colon = strchr(sink, ':');
             if (colon) {
-                int hlen = colon - sink;
-                if (hlen < sizeof(host)) {
-                    strncpy(host, sink, hlen);
-                    host[hlen] = '\0';
+                size_t hlen = (size_t)(colon - sink);
+                if (hlen < sizeof(g_server.tcp_sink_host)) {
+                    memcpy(g_server.tcp_sink_host, sink, hlen);
+                    g_server.tcp_sink_host[hlen] = '\0';
                 }
-                port = atoi(colon + 1);
+                g_server.tcp_sink_port = atoi(colon + 1);
             }
-            int s = socket(AF_INET, SOCK_STREAM, 0);
-            if (s >= 0) {
-                struct sockaddr_in sin;
-                memset(&sin, 0, sizeof(sin));
-                sin.sin_family = AF_INET;
-                sin.sin_addr.s_addr = inet_addr(host);
-                sin.sin_port = htons(port);
-                if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
-                    g_server.tcp_fd = s;
-                    fprintf(stderr, "HD_COMPOSITOR: Connected to TCP sink %s:%d\n", host, port);
-                } else {
-                    fprintf(stderr, "HD_COMPOSITOR_WARN: Failed to connect to TCP sink %s:%d: %s\n",
-                            host, port, strerror(errno));
-                    close(s);
-                }
-            }
+            ensure_tcp_sink();
         }
     }
 
-    signal(SIGALRM, on_timeout);
-    alarm(g_server.timeout_sec);
+    if (g_server.timeout_sec > 0) {
+        signal(SIGALRM, on_timeout);
+        alarm((unsigned int)g_server.timeout_sec);
+    }
 
     g_server.display = wl_display_create();
     if (!g_server.display) {
@@ -703,6 +1125,30 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_server.loop = wl_display_get_event_loop(g_server.display);
+
+    if (g_server.input_port > 0) {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd >= 0) {
+            int opt = 1;
+            setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            int flags = fcntl(lfd, F_GETFL, 0);
+            if (flags >= 0) fcntl(lfd, F_SETFL, flags | O_NONBLOCK);
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            sin.sin_addr.s_addr = inet_addr("127.0.0.1");
+            sin.sin_port = htons((uint16_t)g_server.input_port);
+            if (bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) == 0 && listen(lfd, 4) == 0) {
+                g_server.input_listen_fd = lfd;
+                g_server.input_listen_src = wl_event_loop_add_fd(g_server.loop, lfd, WL_EVENT_READABLE,
+                                                                 on_input_accept, NULL);
+                fprintf(stderr, "HD_COMPOSITOR: Input TCP server listening on 127.0.0.1:%d\n", g_server.input_port);
+            } else {
+                fprintf(stderr, "HD_COMPOSITOR_WARN: Input TCP bind(%d) failed: %s\n", g_server.input_port, strerror(errno));
+                close(lfd);
+            }
+        }
+    }
 
     if (wl_display_init_shm(g_server.display) < 0) {
         fprintf(stderr, "Failed to initialize wl_shm\n");

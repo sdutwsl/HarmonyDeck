@@ -154,6 +154,20 @@ static napi_value GetCompositorStats(napi_env env, napi_callback_info info) {
     return obj;
 }
 
+static napi_value SendInputEvent(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 3) return nullptr;
+    uint32_t type = 0;
+    int32_t a = 0, b = 0;
+    napi_get_value_uint32(env, args[0], &type);
+    napi_get_value_int32(env, args[1], &a);
+    napi_get_value_int32(env, args[2], &b);
+    hd_compositor_send_input(type, a, b);
+    return nullptr;
+}
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
@@ -163,6 +177,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"startCompositor", nullptr, StartCompositor, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopCompositor", nullptr, StopCompositor, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getCompositorStats", nullptr, GetCompositorStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sendInputEvent", nullptr, SendInputEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;
