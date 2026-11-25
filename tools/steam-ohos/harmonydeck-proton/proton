@@ -52,6 +52,13 @@ if [ "$#" -lt 1 ]; then
     exit 2
 fi
 
+# Skip Valve's Windows D3D driver probe on login (slow and unnecessary; matches DroidDeck DD_DRIVER_QUERY_SKIP)
+case " $* " in
+    *d3ddriverquery*)
+        exit 0
+        ;;
+esac
+
 APPID="${SteamAppId:-${STEAM_COMPAT_APP_ID:-0}}"
 COMPAT_DATA="${STEAM_COMPAT_DATA_PATH:-$STEAM_BASE/compatdata/$APPID}"
 WINEPREFIX="$COMPAT_DATA/pfx"

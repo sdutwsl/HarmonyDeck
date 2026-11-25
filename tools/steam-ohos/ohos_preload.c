@@ -1507,9 +1507,14 @@ static char *rewrite_shell_cmd(const char *cmd) {
         return out;
     }
 
-    /* 3. Other steamrtarm64 tools invoked via sh -c (e.g. steamsysinfo, vulkandriverquery, gldriverquery) */
+    /* 3. Other steamrtarm64 ELF tools invoked via sh -c (e.g. steamsysinfo, vulkandriverquery, gldriverquery)
+          Never wrap compatibilitytools.d/proton scripts or Windows .exe paths! */
     const char *rt = strstr(cmd, "/steamrtarm64/");
-    if (rt && strstr(cmd, "ld-linux-aarch64.so.1") == NULL) {
+    if (rt &&
+        strstr(cmd, "ld-linux-aarch64.so.1") == NULL &&
+        strstr(cmd, "/compatibilitytools.d/") == NULL &&
+        strstr(cmd, ".exe") == NULL &&
+        strstr(cmd, ".EXE") == NULL) {
         const char *start = rt;
         while (start > cmd && start[-1] != ' ' && start[-1] != '\t') {
             start--;

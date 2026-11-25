@@ -19,6 +19,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <hilog/log.h>
 #include <native_window/external_window.h>
@@ -113,6 +116,52 @@ static struct hd_server g_server = {
     .serial = 1,
 };
 
+/* === Bounds-safe ARM64 NEON XRGB8888 -> RGBA8888 blit === */
+static void blit_xrgb_to_rgba_safe(const uint8_t *src, uint32_t src_w, uint32_t src_h, uint32_t src_stride, size_t src_bytes,
+                                   uint8_t *dst, int dst_w, int dst_h, int dst_stride, size_t dst_bytes) {
+    if (!src || !dst || dst_w <= 0 || dst_h <= 0 || dst_stride <= 0 || src_stride == 0) return;
+    uint32_t copy_w = src_w;
+    if ((uint32_t)dst_w < copy_w) copy_w = (uint32_t)dst_w;
+    if ((uint32_t)(dst_stride / 4) < copy_w) copy_w = (uint32_t)(dst_stride / 4);
+    if (src_stride / 4 < copy_w) copy_w = src_stride / 4;
+
+    uint32_t copy_h = src_h;
+    if ((uint32_t)dst_h < copy_h) copy_h = (uint32_t)dst_h;
+    uint32_t max_dst_rows = (uint32_t)(dst_bytes / (size_t)dst_stride);
+    if (max_dst_rows < copy_h) copy_h = max_dst_rows;
+    uint32_t max_src_rows = (uint32_t)(src_bytes / (size_t)src_stride);
+    if (max_src_rows < copy_h) copy_h = max_src_rows;
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t alpha_ff = vdupq_n_u8(0xFF);
+#endif
+    for (uint32_t y = 0; y < copy_h; y++) {
+        const uint8_t *srow = src + (size_t)y * (size_t)src_stride;
+        uint8_t *drow = dst + (size_t)y * (size_t)dst_stride;
+        uint32_t x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 16 <= copy_w; x += 16) {
+            uint8x16x4_t bgra = vld4q_u8(srow + (size_t)x * 4);
+            uint8x16x4_t rgba;
+            rgba.val[0] = bgra.val[2];
+            rgba.val[1] = bgra.val[1];
+            rgba.val[2] = bgra.val[0];
+            rgba.val[3] = alpha_ff;
+            vst4q_u8(drow + (size_t)x * 4, rgba);
+        }
+#endif
+        const uint32_t *s32 = (const uint32_t *)srow;
+        uint32_t *d32 = (uint32_t *)drow;
+        for (; x < copy_w; x++) {
+            uint32_t px = s32[x];
+            uint8_t b = px & 0xFF;
+            uint8_t g = (px >> 8) & 0xFF;
+            uint8_t r = (px >> 16) & 0xFF;
+            d32[x] = (0xFFu << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        }
+    }
+}
+
 /* === wl_surface callbacks === */
 static void surface_destroy(struct wl_client *client, struct wl_resource *resource) {
     (void)client;
@@ -203,20 +252,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
                             mapped = (dst != MAP_FAILED);
                         }
                         if (dst && dst != MAP_FAILED) {
-                            int dst_stride = h->stride; // bytes per row
-                            for (int y = 0; y < height; y++) {
-                                const uint32_t *src_row = (const uint32_t *)(pixels + y * stride);
-                                uint32_t *dst_row = (uint32_t *)((uint8_t *)dst + y * dst_stride);
-                                for (int x = 0; x < width; x++) {
-                                    uint32_t px = src_row[x];
-                                    // Wine XRGB8888 memory: byte0=B, byte1=G, byte2=R, byte3=X
-                                    // Target OHOS RGBA_8888 memory: byte0=R, byte1=G, byte2=B, byte3=A
-                                    uint8_t b = px & 0xFF;
-                                    uint8_t g = (px >> 8) & 0xFF;
-                                    uint8_t r = (px >> 16) & 0xFF;
-                                    dst_row[x] = (0xFF << 24) | (b << 16) | (g << 8) | r;
-                                }
-                            }
+                            blit_xrgb_to_rgba_safe(pixels, (uint32_t)width, (uint32_t)height, (uint32_t)stride,
+                                                   (size_t)height * (size_t)stride,
+                                                   (uint8_t *)dst, h->width, h->height, h->stride, bytes);
                             if (mapped) {
                                 munmap(dst, bytes);
                             }
@@ -871,35 +909,37 @@ static void *tcp_receiver_thread_func(void *arg) {
                 int32_t rc = OH_NativeWindow_NativeWindowRequestBuffer(win, &nw_buf, &fenceFd);
                 if (rc == 0 && nw_buf) {
                     BufferHandle *h = OH_NativeWindow_GetBufferHandleFromNative(nw_buf);
-                    if (h) {
+                    if (!h || h->width <= 0 || h->height <= 0 || h->stride <= 0) {
+                        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
+                        if (fenceFd >= 0) close(fenceFd);
+                    } else if (h->width != (int)hdr.width || h->height != (int)hdr.height) {
+                        LOGW("tcp_receiver: buffer geometry mismatch (got %dx%d, want %ux%u), re-applying geometry",
+                             h->width, h->height, hdr.width, hdr.height);
+                        OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
+                        if (fenceFd >= 0) close(fenceFd);
+                        OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, (int)hdr.width, (int)hdr.height);
+                        OH_NativeWindow_NativeWindowHandleOpt(win, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
+                        g_server.buf_w = (int)hdr.width;
+                        g_server.buf_h = (int)hdr.height;
+                    } else {
                         void *dst = h->virAddr;
                         bool mapped = false;
-                        size_t bytes = (h->size > 0) ? (size_t)h->size : (size_t)h->stride * h->height;
+                        size_t bytes = (h->size > 0) ? (size_t)h->size : (size_t)h->stride * (size_t)h->height;
                         if (!dst && h->fd >= 0) {
                             dst = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, 0);
                             mapped = (dst != MAP_FAILED);
                         }
                         if (dst && dst != MAP_FAILED) {
-                            int dst_stride = h->stride;
-                            for (uint32_t y = 0; y < hdr.height; y++) {
-                                const uint32_t *src_row = (const uint32_t *)(frame_buf + y * hdr.stride);
-                                uint32_t *dst_row = (uint32_t *)((uint8_t *)dst + y * dst_stride);
-                                for (uint32_t x = 0; x < hdr.width; x++) {
-                                    uint32_t px = src_row[x];
-                                    uint8_t b = px & 0xFF;
-                                    uint8_t g = (px >> 8) & 0xFF;
-                                    uint8_t r = (px >> 16) & 0xFF;
-                                    dst_row[x] = (0xFF << 24) | (b << 16) | (g << 8) | r;
-                                }
-                            }
+                            blit_xrgb_to_rgba_safe(frame_buf, hdr.width, hdr.height, hdr.stride, hdr.data_len,
+                                                   (uint8_t *)dst, h->width, h->height, h->stride, bytes);
                             if (mapped) munmap(dst, bytes);
                         }
+                        Region region = { .rects = NULL, .rectNumber = 0 };
+                        OH_NativeWindow_NativeWindowFlushBuffer(win, nw_buf, fenceFd, region);
+                        g_server.frame_count++;
+                        g_server.last_width = (int)hdr.width;
+                        g_server.last_height = (int)hdr.height;
                     }
-                    Region region = { .rects = NULL, .rectNumber = 0 };
-                    OH_NativeWindow_NativeWindowFlushBuffer(win, nw_buf, fenceFd, region);
-                    g_server.frame_count++;
-                    g_server.last_width = hdr.width;
-                    g_server.last_height = hdr.height;
                 } else {
                     if (fenceFd >= 0) close(fenceFd);
                 }

@@ -295,7 +295,7 @@ struct Index {
           }
         })
         .onTouch((event: TouchEvent) => {
-          if (this.mouseLeftActive) return;
+          if (this.mouseLeftActive || event.source === SourceType.Mouse) return;
           if (event.touches.length === 0) return;
           const t = event.touches[0];
           this.sendNormPointerMove(t.x, t.y);
