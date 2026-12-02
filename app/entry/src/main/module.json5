@@ -26,10 +26,7 @@
       { "name": "ohos.permission.GET_NETWORK_INFO" },
       { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
       { "name": "ohos.permission.RUN_DYN_CODE" },
-      { "name": "ohos.permission.kernel.EXEMPT_ANONYMOUS_EXECUTABLE_MEMORY" },
-      { "name": "ohos.permission.kernel.ALLOW_DEBUG" },
-      { "name": "ohos.permission.kernel.DEBUGGER" },
-      { "name": "ohos.permission.kernel.IGNORE_LIBRARY_VALIDATION" }
+      { "name": "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY" }
     ]
   }
 }

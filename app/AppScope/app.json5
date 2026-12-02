@@ -1,6 +1,6 @@
 {
   "app": {
-    "bundleName": "com.huawei.mygo",
+    "bundleName": "app.hdeck.launcher",
     "vendor": "harmonydeck",
     "versionCode": 1000000,
     "versionName": "0.1.0",

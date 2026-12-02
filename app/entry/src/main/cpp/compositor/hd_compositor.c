@@ -12,6 +12,10 @@
 #include <poll.h>
 #include <pthread.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <limits.h>
+#include <linux/input-event-codes.h>
 #include <stddef.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -34,6 +38,7 @@
 #include "viewporter-server-protocol.h"
 #include "pointer-constraints-unstable-v1-server-protocol.h"
 #include "relative-pointer-unstable-v1-server-protocol.h"
+#include "keymap_xkb.h"
 
 #undef LOG_DOMAIN
 #undef LOG_TAG
@@ -49,28 +54,59 @@ struct hd_server {
     pthread_t thread;
     pthread_t tcp_thread;
     pthread_t present_thread;
-    pthread_t input_thread;
-    bool running;
+    atomic_bool running;
+    bool tcp_started;
+    bool present_started;
 
     int abs_fd;
     int tcp_listen_fd;
-    int input_listen_fd;
+    int tcp_client_fd;
     struct wl_event_source *abs_source;
+    struct wl_event_source *input_source;
+    struct wl_event_source *resize_timer;
+    struct wl_event_source *bg_frame_timer;
+    bool bg_frame_timer_armed;
+    int input_read_fd;
+    int input_write_fd;
+    int keymap_fd;
 
     pthread_mutex_t window_mutex;
     pthread_mutex_t input_mutex;
-    int input_fd;
     OHNativeWindow *window;
     int buf_w;
     int buf_h;
 
-    uint32_t frame_count;
-    int last_width;
-    int last_height;
-    int client_count;
+    atomic_uint frame_count;
+    atomic_int last_width;
+    atomic_int last_height;
+    atomic_int stat_viewport_w;
+    atomic_int stat_viewport_h;
+    atomic_int stat_target_w;
+    atomic_int stat_target_h;
+    atomic_int client_count;
+    atomic_bool input_debug;
     char socket_path[256];
     char abstract_name[64];
-    uint32_t serial;
+    struct wl_list pointers;
+    struct wl_list keyboards;
+    struct wl_list toplevels;
+    struct wl_list outputs;
+    struct wl_list surfaces;
+    struct wl_resource *input_surface;
+    bool pointer_entered;
+    wl_fixed_t pointer_x;
+    wl_fixed_t pointer_y;
+    bool keys[KEY_CNT];
+    uint32_t locked_modifiers;
+    int viewport_w;
+    int viewport_h;
+    int target_w;
+    int target_h;
+    int pending_target_w;
+    int pending_target_h;
+    int surface_w;
+    int surface_h;
+    bool has_viewport_configure;
 };
 
 struct hd_surface {
@@ -78,12 +114,21 @@ struct hd_surface {
     struct wl_resource *pending_buffer;
     struct wl_resource *current_buffer;
     struct wl_list frame_callbacks;
+    struct wl_list link;
     struct hd_xdg_surface *xdg_surface;
+    struct wl_resource *parent_surface;
+    struct wl_resource *subsurface_res;
 };
 
 struct hd_frame_cb {
     struct wl_resource *resource;
     struct wl_list link;
+};
+
+struct hd_pointer_motion {
+    bool valid;
+    wl_fixed_t x;
+    wl_fixed_t y;
 };
 
 struct hd_xdg_surface {
@@ -96,6 +141,7 @@ struct hd_xdg_surface {
 struct hd_xdg_toplevel {
     struct wl_resource *resource;
     struct hd_xdg_surface *xdg_surface;
+    struct wl_list link;
     char *title;
     char *app_id;
 };
@@ -106,18 +152,142 @@ static struct hd_server g_server = {
     .running = false,
     .abs_fd = -1,
     .tcp_listen_fd = -1,
-    .input_listen_fd = -1,
+    .tcp_client_fd = -1,
     .abs_source = NULL,
-    .input_fd = -1,
+    .resize_timer = NULL,
+    .bg_frame_timer = NULL,
+    .bg_frame_timer_armed = false,
+    .input_read_fd = -1,
+    .input_write_fd = -1,
+    .keymap_fd = -1,
+    .window_mutex = PTHREAD_MUTEX_INITIALIZER,
+    .input_mutex = PTHREAD_MUTEX_INITIALIZER,
     .window = NULL,
     .buf_w = 0,
     .buf_h = 0,
     .frame_count = 0,
     .last_width = 0,
     .last_height = 0,
+    .stat_viewport_w = 0,
+    .stat_viewport_h = 0,
+    .stat_target_w = 0,
+    .stat_target_h = 0,
     .client_count = 0,
-    .serial = 1,
+    .input_debug = false,
 };
+
+static void seat_set_surface(struct wl_resource *surface);
+
+static pthread_mutex_t capture_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char capture_path[PATH_MAX];
+static time_t last_capture;
+static time_t capture_until;
+
+/* Cache mmap() of OHNativeWindowBuffer DMA-BUFs across BufferQueue rotations
+ * (protected by g_server.window_mutex) so we do not fault & munmap 8 MiB per frame. */
+#define HD_NW_MMAP_CACHE_SIZE 8
+struct hd_nw_mmap_slot {
+    OHNativeWindowBuffer *buf;
+    int fd;
+    size_t size;
+    void *ptr;
+};
+static struct hd_nw_mmap_slot g_nw_mmap_cache[HD_NW_MMAP_CACHE_SIZE];
+
+static void nw_mmap_cache_clear_locked(void) {
+    for (int i = 0; i < HD_NW_MMAP_CACHE_SIZE; ++i) {
+        if (g_nw_mmap_cache[i].ptr) {
+            munmap(g_nw_mmap_cache[i].ptr, g_nw_mmap_cache[i].size);
+            g_nw_mmap_cache[i].ptr = NULL;
+        }
+        g_nw_mmap_cache[i].buf = NULL;
+        g_nw_mmap_cache[i].fd = -1;
+        g_nw_mmap_cache[i].size = 0;
+    }
+}
+
+static void *nw_mmap_cache_get_locked(OHNativeWindowBuffer *buf, int fd, size_t size, bool *out_temp) {
+    *out_temp = false;
+    if (fd < 0 || size == 0) return NULL;
+    int empty = -1;
+    for (int i = 0; i < HD_NW_MMAP_CACHE_SIZE; ++i) {
+        if (g_nw_mmap_cache[i].buf == buf && g_nw_mmap_cache[i].fd == fd && g_nw_mmap_cache[i].size == size &&
+            g_nw_mmap_cache[i].ptr) {
+            return g_nw_mmap_cache[i].ptr;
+        }
+        if (g_nw_mmap_cache[i].buf == buf && g_nw_mmap_cache[i].ptr) {
+            munmap(g_nw_mmap_cache[i].ptr, g_nw_mmap_cache[i].size);
+            g_nw_mmap_cache[i].ptr = NULL;
+            g_nw_mmap_cache[i].buf = NULL;
+            g_nw_mmap_cache[i].fd = -1;
+            g_nw_mmap_cache[i].size = 0;
+        }
+        if (empty < 0 && !g_nw_mmap_cache[i].ptr) empty = i;
+    }
+    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) return NULL;
+    if (empty >= 0) {
+        g_nw_mmap_cache[empty].buf = buf;
+        g_nw_mmap_cache[empty].fd = fd;
+        g_nw_mmap_cache[empty].size = size;
+        g_nw_mmap_cache[empty].ptr = ptr;
+    } else {
+        *out_temp = true;
+    }
+    return ptr;
+}
+
+int hd_compositor_capture_ppm(const char *path) {
+    if (!path || strlen(path) + sizeof(".XXXXXX") >= sizeof(capture_path)) return -EINVAL;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -errno;
+    pthread_mutex_lock(&capture_mutex);
+    snprintf(capture_path, sizeof(capture_path), "%s", path);
+    last_capture = 0;
+    capture_until = now.tv_sec + 30;
+    pthread_mutex_unlock(&capture_mutex);
+    return 0;
+}
+
+static void capture_ppm(const uint8_t *pixels, int width, int height, int stride) {
+    if (width < 1 || width > 8192 || height < 1 || height > 8192 || stride < width * 4) return;
+    char path[PATH_MAX];
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return;
+    pthread_mutex_lock(&capture_mutex);
+    if (now.tv_sec >= capture_until || now.tv_sec == last_capture) {
+        pthread_mutex_unlock(&capture_mutex);
+        return;
+    }
+    memcpy(path, capture_path, sizeof(path));
+    last_capture = now.tv_sec;
+    pthread_mutex_unlock(&capture_mutex);
+
+    char temp[PATH_MAX];
+    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
+    int fd = mkstemp(temp);
+    if (fd < 0) return;
+    FILE *file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        unlink(temp);
+        return;
+    }
+    uint8_t *row = malloc((size_t)width * 3);
+    bool ok = row && fprintf(file, "P6\n%d %d\n255\n", width, height) > 0;
+    for (int y = 0; y < height && ok; ++y) {
+        const uint8_t *src = pixels + (size_t)y * stride;
+        for (int x = 0; x < width; ++x) {
+            row[x * 3] = src[x * 4 + 2];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4];
+        }
+        ok = fwrite(row, 3, width, file) == (size_t)width;
+    }
+    free(row);
+    if (fclose(file) != 0) ok = false;
+    if (!ok || rename(temp, path) < 0) unlink(temp);
+}
 
 /* === Bounds-safe ARM64 NEON XRGB8888 -> RGBA8888 blit === */
 static void blit_xrgb_to_rgba_safe(const uint8_t *src, uint32_t src_w, uint32_t src_h, uint32_t src_stride, size_t src_bytes,
@@ -136,7 +306,11 @@ static void blit_xrgb_to_rgba_safe(const uint8_t *src, uint32_t src_w, uint32_t 
     if (max_src_rows < copy_h) copy_h = max_src_rows;
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    const uint8x16_t alpha_ff = vdupq_n_u8(0xFF);
+    static const uint8_t kShufBytes[16] = {
+        2, 1, 0, 3,  6, 5, 4, 7,  10, 9, 8, 11,  14, 13, 12, 15
+    };
+    const uint8x16_t shuf = vld1q_u8(kShufBytes);
+    const uint8x16_t alpha_mask = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
 #endif
     for (uint32_t y = 0; y < copy_h; y++) {
         const uint8_t *srow = src + (size_t)y * (size_t)src_stride;
@@ -144,13 +318,17 @@ static void blit_xrgb_to_rgba_safe(const uint8_t *src, uint32_t src_w, uint32_t 
         uint32_t x = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         for (; x + 16 <= copy_w; x += 16) {
-            uint8x16x4_t bgra = vld4q_u8(srow + (size_t)x * 4);
-            uint8x16x4_t rgba;
-            rgba.val[0] = bgra.val[2];
-            rgba.val[1] = bgra.val[1];
-            rgba.val[2] = bgra.val[0];
-            rgba.val[3] = alpha_ff;
-            vst4q_u8(drow + (size_t)x * 4, rgba);
+            const uint8_t *sp = srow + (size_t)x * 4;
+            uint8_t *dp = drow + (size_t)x * 4;
+            __builtin_prefetch(sp + 256, 0, 0);
+            uint8x16_t v0 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp),      shuf), alpha_mask);
+            uint8x16_t v1 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp + 16), shuf), alpha_mask);
+            uint8x16_t v2 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp + 32), shuf), alpha_mask);
+            uint8x16_t v3 = vorrq_u8(vqtbl1q_u8(vld1q_u8(sp + 48), shuf), alpha_mask);
+            vst1q_u8(dp,      v0);
+            vst1q_u8(dp + 16, v1);
+            vst1q_u8(dp + 32, v2);
+            vst1q_u8(dp + 48, v3);
         }
 #endif
         const uint32_t *s32 = (const uint32_t *)srow;
@@ -185,13 +363,25 @@ static void surface_damage(struct wl_client *client, struct wl_resource *resourc
     (void)client; (void)resource; (void)x; (void)y; (void)width; (void)height;
 }
 
+static void frame_callback_destroy(struct wl_resource *resource) {
+    struct hd_frame_cb *callback = wl_resource_get_user_data(resource);
+    wl_list_remove(&callback->link);
+    free(callback);
+}
+
 static void surface_frame(struct wl_client *client, struct wl_resource *resource, uint32_t callback_id) {
     struct hd_surface *surface = wl_resource_get_user_data(resource);
     if (!surface) return;
     struct hd_frame_cb *cb = calloc(1, sizeof(*cb));
     if (!cb) return;
     cb->resource = wl_resource_create(client, &wl_callback_interface, 1, callback_id);
+    if (!cb->resource) {
+        free(cb);
+        wl_client_post_no_memory(client);
+        return;
+    }
     wl_list_insert(&surface->frame_callbacks, &cb->link);
+    wl_resource_set_implementation(cb->resource, NULL, cb, frame_callback_destroy);
 }
 
 static void surface_set_opaque_region(struct wl_client *client, struct wl_resource *resource, struct wl_resource *region) {
@@ -200,6 +390,161 @@ static void surface_set_opaque_region(struct wl_client *client, struct wl_resour
 
 static void surface_set_input_region(struct wl_client *client, struct wl_resource *resource, struct wl_resource *region) {
     (void)client; (void)resource; (void)region;
+}
+
+static uint64_t now_us(void);
+static void raise_thread_qos(const char *name);
+static void wait_and_close_fence(int fence_fd);
+
+static void present_surface(const uint8_t *pixels, int width, int height, int stride, uint32_t format) {
+    static uint64_t wl_stat_t0 = 0;
+    static uint32_t wl_stat_frames = 0;
+    static uint64_t wl_stat_req = 0, wl_stat_blit = 0, wl_stat_flush = 0;
+
+    g_server.frame_count++;
+    g_server.surface_w = width;
+    g_server.surface_h = height;
+    g_server.last_width = width;
+    g_server.last_height = height;
+
+    if (g_server.frame_count <= 5 || g_server.frame_count % 60 == 0) {
+        LOGI("Frame #%{public}u: %{public}dx%{public}d stride=%{public}d fmt=0x%{public}08x",
+             g_server.frame_count, width, height, stride, format);
+    }
+
+    uint64_t t0 = now_us();
+    uint64_t t1 = t0, t2 = t0, t3 = t0;
+    bool presented = false;
+
+    pthread_mutex_lock(&g_server.window_mutex);
+    OHNativeWindow *win = g_server.window;
+    if (win) {
+        if (g_server.buf_w != width || g_server.buf_h != height) {
+            nw_mmap_cache_clear_locked();
+            OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, width, height);
+            OH_NativeWindow_NativeWindowHandleOpt(win, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
+            OH_NativeWindow_NativeWindowHandleOpt(win, SET_TIMEOUT, 50);
+            int32_t sm_rc = OH_NativeWindow_NativeWindowSetScalingModeV2(win, OH_SCALING_MODE_SCALE_FIT_V2);
+            g_server.buf_w = width;
+            g_server.buf_h = height;
+            LOGI("NativeWindow buffer geometry set to %{public}dx%{public}d (scale_fit rc=%{public}d)",
+                 width, height, sm_rc);
+        }
+
+        OHNativeWindowBuffer *nw_buf = NULL;
+        int fenceFd = -1;
+        int32_t rc = OH_NativeWindow_NativeWindowRequestBuffer(win, &nw_buf, &fenceFd);
+        if (rc == 0 && nw_buf) {
+            wait_and_close_fence(fenceFd);
+            BufferHandle *h = OH_NativeWindow_GetBufferHandleFromNative(nw_buf);
+            if (h && (h->width != width || h->height != height)) {
+                LOGW("present_wl: buffer geometry mismatch (got %{public}dx%{public}d, want %{public}dx%{public}d), re-requesting",
+                     h->width, h->height, width, height);
+                nw_mmap_cache_clear_locked();
+                OH_NativeWindow_NativeWindowAbortBuffer(win, nw_buf);
+                OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, width, height);
+                OH_NativeWindow_NativeWindowSetScalingModeV2(win, OH_SCALING_MODE_SCALE_FIT_V2);
+                nw_buf = NULL;
+                fenceFd = -1;
+                rc = OH_NativeWindow_NativeWindowRequestBuffer(win, &nw_buf, &fenceFd);
+                if (rc == 0 && nw_buf) {
+                    wait_and_close_fence(fenceFd);
+                    h = OH_NativeWindow_GetBufferHandleFromNative(nw_buf);
+                } else {
+                    if (fenceFd >= 0) close(fenceFd);
+                    h = NULL;
+                }
+            }
+            t1 = now_us();
+            if (nw_buf && h) {
+                void *dst = h->virAddr;
+                bool temp_mapped = false;
+                size_t bytes = (h->size > 0) ? (size_t)h->size : (size_t)h->stride * h->height;
+                if (g_server.frame_count <= 5) {
+                    LOGI("present_wl buf: nw=%{public}p vir=%{public}p fd=%{public}d stride=%{public}d size=%{public}zu",
+                         nw_buf, h->virAddr, h->fd, h->stride, bytes);
+                }
+                if (!dst && h->fd >= 0) {
+                    dst = nw_mmap_cache_get_locked(nw_buf, h->fd, bytes, &temp_mapped);
+                }
+                if (dst && dst != MAP_FAILED) {
+                    blit_xrgb_to_rgba_safe(pixels, (uint32_t)width, (uint32_t)height, (uint32_t)stride,
+                                           (size_t)height * (size_t)stride,
+                                           (uint8_t *)dst, h->width, h->height, h->stride, bytes);
+                    if (temp_mapped) {
+                        munmap(dst, bytes);
+                    }
+                }
+            }
+            t2 = now_us();
+            if (nw_buf) {
+                Region region = { .rects = NULL, .rectNumber = 0 };
+                int32_t flushed = OH_NativeWindow_NativeWindowFlushBuffer(win, nw_buf, -1, region);
+                t3 = now_us();
+                presented = (flushed == 0);
+                if (g_server.frame_count <= 5 || g_server.frame_count % 60 == 0) {
+                    LOGI("XComponent flush frame=%{public}u rc=%{public}d", g_server.frame_count, flushed);
+                }
+            }
+        } else {
+            if (fenceFd >= 0) close(fenceFd);
+        }
+    }
+    pthread_mutex_unlock(&g_server.window_mutex);
+    if (presented) {
+        if (wl_stat_t0 == 0) wl_stat_t0 = t0;
+        wl_stat_frames++;
+        wl_stat_req += (t1 - t0);
+        wl_stat_blit += (t2 - t1);
+        wl_stat_flush += (t3 - t2);
+        if (t3 - wl_stat_t0 >= 2000000ull) {
+            LOGI("present_wl: %{public}.1f fps (%{public}u frames) req=%{public}lluus blit=%{public}lluus flush=%{public}lluus",
+                 (double)wl_stat_frames * 1e6 / (double)(t3 - wl_stat_t0),
+                 wl_stat_frames,
+                 (unsigned long long)(wl_stat_req / wl_stat_frames),
+                 (unsigned long long)(wl_stat_blit / wl_stat_frames),
+                 (unsigned long long)(wl_stat_flush / wl_stat_frames));
+            wl_stat_t0 = t3;
+            wl_stat_frames = 0;
+            wl_stat_req = wl_stat_blit = wl_stat_flush = 0;
+        }
+    }
+    if (format == WL_SHM_FORMAT_XRGB8888 || format == WL_SHM_FORMAT_ARGB8888) {
+        capture_ppm(pixels, width, height, stride);
+    }
+}
+
+static void flush_surface_frame_callbacks(struct hd_surface *surface, uint32_t ts_ms) {
+    struct hd_frame_cb *cb, *tmp;
+    wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
+        wl_callback_send_done(cb->resource, ts_ms);
+        wl_resource_destroy(cb->resource);
+    }
+}
+
+static void flush_focused_frame_callbacks(struct wl_resource *focus_res) {
+    if (!focus_res) return;
+    uint32_t ts_ms = (uint32_t)(now_us() / 1000ull);
+    struct hd_surface *s;
+    wl_list_for_each(s, &g_server.surfaces, link) {
+        struct wl_resource *owner = s->parent_surface ? s->parent_surface : s->resource;
+        if (owner == focus_res && !wl_list_empty(&s->frame_callbacks)) {
+            flush_surface_frame_callbacks(s, ts_ms);
+        }
+    }
+}
+
+static int bg_frame_timer_cb(void *data) {
+    (void)data;
+    g_server.bg_frame_timer_armed = false;
+    uint32_t ts_ms = (uint32_t)(now_us() / 1000ull);
+    struct hd_surface *s;
+    wl_list_for_each(s, &g_server.surfaces, link) {
+        if (!wl_list_empty(&s->frame_callbacks)) {
+            flush_surface_frame_callbacks(s, ts_ms);
+        }
+    }
+    return 0;
 }
 
 static void surface_commit(struct wl_client *client, struct wl_resource *resource) {
@@ -221,67 +566,29 @@ static void surface_commit(struct wl_client *client, struct wl_resource *resourc
 
             wl_shm_buffer_begin_access(shm);
 
-            g_server.frame_count++;
-            g_server.last_width = width;
-            g_server.last_height = height;
-
-            if (g_server.frame_count <= 5 || g_server.frame_count % 60 == 0) {
-                LOGI("Frame #%{public}u: %{public}dx%{public}d stride=%{public}d fmt=0x%{public}08x",
-                     g_server.frame_count, width, height, stride, format);
+            struct wl_resource *owner = surface->parent_surface ? surface->parent_surface : resource;
+            if (!g_server.input_surface && !surface->parent_surface &&
+                surface->xdg_surface && surface->xdg_surface->toplevel) {
+                seat_set_surface(resource);
             }
-
-            pthread_mutex_lock(&g_server.window_mutex);
-            OHNativeWindow *win = g_server.window;
-            if (win) {
-                if (g_server.buf_w != width || g_server.buf_h != height) {
-                    OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY, width, height);
-                    OH_NativeWindow_NativeWindowHandleOpt(win, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
-                    g_server.buf_w = width;
-                    g_server.buf_h = height;
-                    LOGI("NativeWindow buffer geometry set to %{public}dx%{public}d", width, height);
-                }
-
-                OHNativeWindowBuffer *nw_buf = NULL;
-                int fenceFd = -1;
-                int32_t rc = OH_NativeWindow_NativeWindowRequestBuffer(win, &nw_buf, &fenceFd);
-                if (rc == 0 && nw_buf) {
-                    BufferHandle *h = OH_NativeWindow_GetBufferHandleFromNative(nw_buf);
-                    if (h) {
-                        void *dst = h->virAddr;
-                        bool mapped = false;
-                        size_t bytes = (h->size > 0) ? (size_t)h->size : (size_t)h->stride * h->height;
-                        if (!dst && h->fd >= 0) {
-                            dst = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, 0);
-                            mapped = (dst != MAP_FAILED);
-                        }
-                        if (dst && dst != MAP_FAILED) {
-                            blit_xrgb_to_rgba_safe(pixels, (uint32_t)width, (uint32_t)height, (uint32_t)stride,
-                                                   (size_t)height * (size_t)stride,
-                                                   (uint8_t *)dst, h->width, h->height, h->stride, bytes);
-                            if (mapped) {
-                                munmap(dst, bytes);
-                            }
-                        }
-                    }
-                    Region region = { .rects = NULL, .rectNumber = 0 };
-                    OH_NativeWindow_NativeWindowFlushBuffer(win, nw_buf, fenceFd, region);
-                } else {
-                    if (fenceFd >= 0) close(fenceFd);
-                }
+            bool is_focused = (g_server.input_surface == owner);
+            if (is_focused) {
+                present_surface(pixels, width, height, stride, format);
             }
-            pthread_mutex_unlock(&g_server.window_mutex);
-
             wl_shm_buffer_end_access(shm);
             wl_buffer_send_release(surface->current_buffer);
 
-            // Respond to all frame callbacks
-            struct hd_frame_cb *cb, *tmp;
-            wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
-                wl_callback_send_done(cb->resource, 16);
-                wl_resource_destroy(cb->resource);
-                free(cb);
+            // Fire frame callbacks immediately for the focused window (and its
+            // subsurfaces), but throttle hidden background windows (e.g. Steam
+            // Big Picture while a game is fullscreen) to 2 Hz so Chromium/Xwayland
+            // stops burning CPU and Venus GPU cycles behind the game.
+            if (is_focused) {
+                flush_surface_frame_callbacks(surface, (uint32_t)(now_us() / 1000ull));
+            } else if (!wl_list_empty(&surface->frame_callbacks) &&
+                       g_server.bg_frame_timer && !g_server.bg_frame_timer_armed) {
+                wl_event_source_timer_update(g_server.bg_frame_timer, 500);
+                g_server.bg_frame_timer_armed = true;
             }
-            wl_list_init(&surface->frame_callbacks);
         }
     }
 }
@@ -312,15 +619,35 @@ static const struct wl_surface_interface surface_implementation = {
     .damage_buffer = surface_damage_buffer,
 };
 
+static void focus_top_toplevel(void) {
+    struct hd_xdg_toplevel *tl;
+    wl_list_for_each(tl, &g_server.toplevels, link) {
+        if (tl->xdg_surface && tl->xdg_surface->surface && tl->xdg_surface->surface->resource) {
+            seat_set_surface(tl->xdg_surface->surface->resource);
+            return;
+        }
+    }
+    g_server.input_surface = NULL;
+    g_server.pointer_entered = false;
+}
+
 static void surface_resource_destroy(struct wl_resource *resource) {
     struct hd_surface *surface = wl_resource_get_user_data(resource);
     if (surface) {
+        bool was_focused = (g_server.input_surface == resource);
+        if (was_focused) {
+            g_server.input_surface = NULL;
+            g_server.pointer_entered = false;
+        }
+        if (surface->xdg_surface) surface->xdg_surface->surface = NULL;
+        if (surface->subsurface_res) wl_resource_set_user_data(surface->subsurface_res, NULL);
         struct hd_frame_cb *cb, *tmp;
         wl_list_for_each_safe(cb, tmp, &surface->frame_callbacks, link) {
             wl_resource_destroy(cb->resource);
-            free(cb);
         }
+        wl_list_remove(&surface->link);
         free(surface);
+        if (was_focused) focus_top_toplevel();
     }
 }
 
@@ -333,14 +660,32 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
         return;
     }
     wl_list_init(&surface->frame_callbacks);
+    wl_list_insert(&g_server.surfaces, &surface->link);
     surface->resource = wl_resource_create(client, &wl_surface_interface, 4, id);
     wl_resource_set_implementation(surface->resource, &surface_implementation, surface, surface_resource_destroy);
 }
 
+static void destroy_resource(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct wl_region_interface region_implementation = {
+    .destroy = destroy_resource,
+    .add = surface_damage,
+    .subtract = surface_damage,
+};
+
 static void compositor_create_region(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
     (void)resource;
     struct wl_resource *res = wl_resource_create(client, &wl_region_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    // The renderer copies the whole surface. Xwayland still uses region
+    // requests for opaque/input hints and must be able to destroy them.
+    wl_resource_set_implementation(res, &region_implementation, NULL, NULL);
 }
 
 static const struct wl_compositor_interface compositor_implementation = {
@@ -355,6 +700,41 @@ static void compositor_bind(struct wl_client *client, void *data, uint32_t versi
 }
 
 /* === wl_subcompositor callbacks === */
+static void subsurface_destroy(struct wl_client *client, struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+static void subsurface_set_position(struct wl_client *client, struct wl_resource *resource, int32_t x, int32_t y) {
+    (void)client; (void)resource; (void)x; (void)y;
+}
+static void subsurface_place_above(struct wl_client *client, struct wl_resource *resource, struct wl_resource *sibling) {
+    (void)client; (void)resource; (void)sibling;
+}
+static void subsurface_place_below(struct wl_client *client, struct wl_resource *resource, struct wl_resource *sibling) {
+    (void)client; (void)resource; (void)sibling;
+}
+static void subsurface_set_sync(struct wl_client *client, struct wl_resource *resource) {
+    (void)client; (void)resource;
+}
+static void subsurface_set_desync(struct wl_client *client, struct wl_resource *resource) {
+    (void)client; (void)resource;
+}
+static void subsurface_resource_destroy(struct wl_resource *resource) {
+    struct hd_surface *child = wl_resource_get_user_data(resource);
+    if (child) {
+        child->parent_surface = NULL;
+        child->subsurface_res = NULL;
+    }
+}
+static const struct wl_subsurface_interface subsurface_implementation = {
+    .destroy = subsurface_destroy,
+    .set_position = subsurface_set_position,
+    .place_above = subsurface_place_above,
+    .place_below = subsurface_place_below,
+    .set_sync = subsurface_set_sync,
+    .set_desync = subsurface_set_desync,
+};
+
 static void subcompositor_destroy(struct wl_client *client, struct wl_resource *resource) {
     (void)client;
     wl_resource_destroy(resource);
@@ -362,9 +742,18 @@ static void subcompositor_destroy(struct wl_client *client, struct wl_resource *
 
 static void subcompositor_get_subsurface(struct wl_client *client, struct wl_resource *resource,
                                          uint32_t id, struct wl_resource *surface, struct wl_resource *parent) {
-    (void)resource; (void)surface; (void)parent;
+    (void)resource;
     struct wl_resource *res = wl_resource_create(client, &wl_subsurface_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct hd_surface *child = surface ? wl_resource_get_user_data(surface) : NULL;
+    if (child) {
+        child->parent_surface = parent;
+        child->subsurface_res = res;
+    }
+    wl_resource_set_implementation(res, &subsurface_implementation, child, subsurface_resource_destroy);
 }
 
 static const struct wl_subcompositor_interface subcompositor_implementation = {
@@ -379,6 +768,38 @@ static void subcompositor_bind(struct wl_client *client, void *data, uint32_t ve
 }
 
 /* === xdg_wm_base callbacks === */
+static void xdg_positioner_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
+static void xdg_positioner_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { (void)c; (void)r; (void)w; (void)h; }
+static void xdg_positioner_set_anchor_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h) { (void)c; (void)r; (void)x; (void)y; (void)w; (void)h; }
+static void xdg_positioner_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) { (void)c; (void)r; (void)a; }
+static void xdg_positioner_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) { (void)c; (void)r; (void)g; }
+static void xdg_positioner_set_constraint_adjustment(struct wl_client *c, struct wl_resource *r, uint32_t a) { (void)c; (void)r; (void)a; }
+static void xdg_positioner_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) { (void)c; (void)r; (void)x; (void)y; }
+static void xdg_positioner_set_reactive(struct wl_client *c, struct wl_resource *r) { (void)c; (void)r; }
+static void xdg_positioner_set_parent_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) { (void)c; (void)r; (void)w; (void)h; }
+static void xdg_positioner_set_parent_configure(struct wl_client *c, struct wl_resource *r, uint32_t s) { (void)c; (void)r; (void)s; }
+static const struct xdg_positioner_interface xdg_positioner_implementation = {
+    .destroy = xdg_positioner_destroy,
+    .set_size = xdg_positioner_set_size,
+    .set_anchor_rect = xdg_positioner_set_anchor_rect,
+    .set_anchor = xdg_positioner_set_anchor,
+    .set_gravity = xdg_positioner_set_gravity,
+    .set_constraint_adjustment = xdg_positioner_set_constraint_adjustment,
+    .set_offset = xdg_positioner_set_offset,
+    .set_reactive = xdg_positioner_set_reactive,
+    .set_parent_size = xdg_positioner_set_parent_size,
+    .set_parent_configure = xdg_positioner_set_parent_configure,
+};
+
+static void xdg_popup_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
+static void xdg_popup_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t s) { (void)c; (void)r; (void)seat; (void)s; }
+static void xdg_popup_reposition(struct wl_client *c, struct wl_resource *r, struct wl_resource *p, uint32_t t) { (void)c; (void)r; (void)p; (void)t; }
+static const struct xdg_popup_interface xdg_popup_implementation = {
+    .destroy = xdg_popup_destroy,
+    .grab = xdg_popup_grab,
+    .reposition = xdg_popup_reposition,
+};
+
 static void xdg_wm_base_destroy(struct wl_client *client, struct wl_resource *resource) {
     (void)client;
     wl_resource_destroy(resource);
@@ -387,7 +808,11 @@ static void xdg_wm_base_destroy(struct wl_client *client, struct wl_resource *re
 static void xdg_wm_base_create_positioner(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
     (void)resource;
     struct wl_resource *res = wl_resource_create(client, &xdg_positioner_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &xdg_positioner_implementation, NULL, NULL);
 }
 
 static void xdg_toplevel_destroy(struct wl_client *client, struct wl_resource *resource) {
@@ -479,15 +904,94 @@ static const struct xdg_toplevel_interface xdg_toplevel_implementation = {
     .set_minimized = xdg_toplevel_set_minimized,
 };
 
+static void compute_render_size(int win_w, int win_h, int *out_w, int *out_h) {
+    if (win_w <= 0 || win_h <= 0) {
+        *out_w = 1920;
+        *out_h = 1080;
+        return;
+    }
+    int long_edge = (win_w >= win_h) ? win_w : win_h;
+    double scale = (long_edge > HD_MAX_RENDER_LONG_EDGE)
+                       ? ((double)HD_MAX_RENDER_LONG_EDGE / (double)long_edge)
+                       : 1.0;
+    int rw = (int)(win_w * scale + 0.5);
+    int rh = (int)(win_h * scale + 0.5);
+    rw &= ~1;
+    rh &= ~1;
+    if (rw < 320) rw = 320;
+    if (rh < 200) rh = 200;
+    *out_w = rw;
+    *out_h = rh;
+}
+
+static void send_toplevel_configure(struct hd_xdg_toplevel *toplevel, int rw, int rh) {
+    if (!toplevel || !toplevel->resource || !toplevel->xdg_surface || !toplevel->xdg_surface->resource) return;
+    struct wl_array states;
+    wl_array_init(&states);
+    uint32_t *st = wl_array_add(&states, sizeof(*st));
+    if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
+    xdg_toplevel_send_configure(toplevel->resource, rw, rh, &states);
+    wl_array_release(&states);
+    xdg_surface_send_configure(toplevel->xdg_surface->resource, wl_display_next_serial(g_server.display));
+}
+
+static void apply_render_size(int rw, int rh) {
+    if (rw <= 0 || rh <= 0) return;
+    if (rw == g_server.target_w && rh == g_server.target_h && g_server.has_viewport_configure) {
+        return;
+    }
+    g_server.target_w = rw;
+    g_server.target_h = rh;
+    g_server.stat_target_w = rw;
+    g_server.stat_target_h = rh;
+    g_server.has_viewport_configure = true;
+
+    int out_count = 0;
+    struct wl_resource *out_res;
+    wl_resource_for_each(out_res, &g_server.outputs) {
+        wl_output_send_mode(out_res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, rw, rh, 60000);
+        if (wl_resource_get_version(out_res) >= 2) {
+            wl_output_send_done(out_res);
+        }
+        out_count++;
+    }
+
+    int tl_count = 0;
+    struct hd_xdg_toplevel *tl;
+    wl_list_for_each(tl, &g_server.toplevels, link) {
+        send_toplevel_configure(tl, rw, rh);
+        tl_count++;
+    }
+
+    if (g_server.display) {
+        wl_display_flush_clients(g_server.display);
+    }
+    LOGI("Viewport %{public}dx%{public}d -> render %{public}dx%{public}d (cap=%{public}d, toplevels=%{public}d, outputs=%{public}d)",
+         g_server.viewport_w, g_server.viewport_h, rw, rh, HD_MAX_RENDER_LONG_EDGE, tl_count, out_count);
+}
+
+static int resize_timer_cb(void *data) {
+    (void)data;
+    if (g_server.pending_target_w > 0 && g_server.pending_target_h > 0) {
+        apply_render_size(g_server.pending_target_w, g_server.pending_target_h);
+    }
+    return 0;
+}
+
 static void xdg_toplevel_resource_destroy(struct wl_resource *resource) {
     struct hd_xdg_toplevel *toplevel = wl_resource_get_user_data(resource);
     if (toplevel) {
+        struct wl_resource *surf_res =
+            (toplevel->xdg_surface && toplevel->xdg_surface->surface) ? toplevel->xdg_surface->surface->resource : NULL;
+        bool was_focused = (surf_res && g_server.input_surface == surf_res);
+        wl_list_remove(&toplevel->link);
         free(toplevel->title);
         free(toplevel->app_id);
         if (toplevel->xdg_surface) {
             toplevel->xdg_surface->toplevel = NULL;
         }
         free(toplevel);
+        if (was_focused) focus_top_toplevel();
     }
 }
 
@@ -507,22 +1011,29 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     }
     toplevel->xdg_surface = xdg_surface;
     xdg_surface->toplevel = toplevel;
+    wl_list_insert(&g_server.toplevels, &toplevel->link);
 
     toplevel->resource = wl_resource_create(client, &xdg_toplevel_interface, 1, id);
     wl_resource_set_implementation(toplevel->resource, &xdg_toplevel_implementation, toplevel, xdg_toplevel_resource_destroy);
 
-    struct wl_array states;
-    wl_array_init(&states);
-    xdg_toplevel_send_configure(toplevel->resource, 0, 0, &states);
-    wl_array_release(&states);
-    xdg_surface_send_configure(xdg_surface->resource, ++g_server.serial);
+    int cw = g_server.target_w > 0 ? g_server.target_w : 0;
+    int ch = g_server.target_h > 0 ? g_server.target_h : 0;
+    LOGI("xdg_surface_get_toplevel: initial configure %{public}dx%{public}d", cw, ch);
+    send_toplevel_configure(toplevel, cw, ch);
+    if (xdg_surface->surface && xdg_surface->surface->resource) {
+        seat_set_surface(xdg_surface->surface->resource);
+    }
 }
 
 static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *resource,
                                   uint32_t id, struct wl_resource *parent, struct wl_resource *positioner) {
     (void)resource; (void)parent; (void)positioner;
     struct wl_resource *res = wl_resource_create(client, &xdg_popup_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &xdg_popup_implementation, NULL, NULL);
 }
 
 static void xdg_surface_set_window_geometry(struct wl_client *client, struct wl_resource *resource,
@@ -549,6 +1060,7 @@ static const struct xdg_surface_interface xdg_surface_implementation = {
 static void xdg_surface_resource_destroy(struct wl_resource *resource) {
     struct hd_xdg_surface *xdg_surface = wl_resource_get_user_data(resource);
     if (xdg_surface) {
+        if (xdg_surface->toplevel) xdg_surface->toplevel->xdg_surface = NULL;
         if (xdg_surface->surface) {
             xdg_surface->surface->xdg_surface = NULL;
         }
@@ -592,22 +1104,380 @@ static void xdg_wm_base_bind(struct wl_client *client, void *data, uint32_t vers
 }
 
 /* === wl_seat callbacks === */
+enum hd_input_type {
+    HD_IN_POINTER_MOVE = 1,
+    HD_IN_POINTER_BUTTON,
+    HD_IN_POINTER_AXIS,
+    HD_IN_KEY,
+    HD_IN_POINTER_LEAVE,
+    HD_IN_POINTER_MOVE_PX,
+    HD_IN_VIEWPORT_RESIZE,
+};
+
+struct hd_input_event {
+    uint32_t type;
+    int32_t a;
+    int32_t b;
+    double fx;
+    double fy;
+    double raw_vp_x;
+    double raw_vp_y;
+    double area_vp_w;
+    double area_vp_h;
+};
+
+static bool seat_owns_focus(struct wl_resource *resource) {
+    return g_server.input_surface &&
+           wl_resource_get_client(resource) == wl_resource_get_client(g_server.input_surface);
+}
+
+static void pointer_frame(struct wl_resource *pointer) {
+    if (wl_resource_get_version(pointer) >= WL_POINTER_FRAME_SINCE_VERSION) {
+        wl_pointer_send_frame(pointer);
+    }
+}
+
+static uint32_t depressed_modifiers(void) {
+    // Modifier indices from the bundled US XKB keymap.
+    const bool *keys = g_server.keys;
+    return ((keys[KEY_LEFTSHIFT] || keys[KEY_RIGHTSHIFT]) << 0) |
+           ((keys[KEY_LEFTCTRL] || keys[KEY_RIGHTCTRL]) << 2) |
+           ((keys[KEY_LEFTALT] || keys[KEY_RIGHTALT]) << 3) |
+           ((keys[KEY_LEFTMETA] || keys[KEY_RIGHTMETA]) << 6);
+}
+
+static void keyboard_enter(struct wl_resource *keyboard, uint32_t serial) {
+    uint32_t pressed[KEY_CNT];
+    size_t count = 0;
+    for (uint32_t key = 0; key < KEY_CNT; key++) {
+        if (g_server.keys[key]) pressed[count++] = key;
+    }
+    struct wl_array keys = {count * sizeof(*pressed), sizeof(pressed), pressed};
+    wl_keyboard_send_enter(keyboard, serial, g_server.input_surface, &keys);
+    wl_keyboard_send_modifiers(keyboard, serial, depressed_modifiers(), 0, g_server.locked_modifiers, 0);
+}
+
+static void seat_set_surface(struct wl_resource *surface) {
+    if (g_server.input_surface == surface) return;
+    struct wl_resource *prev = g_server.input_surface;
+    uint32_t serial = wl_display_next_serial(g_server.display);
+    if (prev) {
+        struct wl_client *prev_client = wl_resource_get_client(prev);
+        struct wl_resource *keyboard;
+        wl_resource_for_each(keyboard, &g_server.keyboards) {
+            if (wl_resource_get_client(keyboard) == prev_client) {
+                wl_keyboard_send_leave(keyboard, serial, prev);
+            }
+        }
+        if (g_server.pointer_entered) {
+            struct wl_resource *pointer;
+            wl_resource_for_each(pointer, &g_server.pointers) {
+                if (wl_resource_get_client(pointer) == prev_client) {
+                    wl_pointer_send_leave(pointer, serial, prev);
+                    pointer_frame(pointer);
+                }
+            }
+        }
+    }
+    g_server.input_surface = surface;
+    g_server.pointer_entered = false;
+    if (surface) {
+        serial = wl_display_next_serial(g_server.display);
+        struct wl_resource *keyboard;
+        wl_resource_for_each(keyboard, &g_server.keyboards) {
+            if (seat_owns_focus(keyboard)) keyboard_enter(keyboard, serial);
+        }
+        flush_focused_frame_callbacks(surface);
+    }
+    LOGI("Wayland seat focused surface=%{public}p (prev=%{public}p)", surface, prev);
+}
+
+static void map_pointer_px(double px_x, double px_y,
+                           double raw_vp_x, double raw_vp_y,
+                           double area_vp_w, double area_vp_h) {
+    int sw = g_server.surface_w > 0 ? g_server.surface_w
+             : (g_server.target_w > 0 ? g_server.target_w : 1920);
+    int sh = g_server.surface_h > 0 ? g_server.surface_h
+             : (g_server.target_h > 0 ? g_server.target_h : 1080);
+    double vw = g_server.viewport_w > 0 ? (double)g_server.viewport_w : (double)sw;
+    double vh = g_server.viewport_h > 0 ? (double)g_server.viewport_h : (double)sh;
+
+    /* Exact inverse of OH_SCALING_MODE_SCALE_FIT_V2 centered display rect. */
+    double scale_x = vw / (double)sw;
+    double scale_y = vh / (double)sh;
+    double scale = (scale_x < scale_y) ? scale_x : scale_y;
+    if (scale <= 0.0) scale = 1.0;
+    double disp_w = (double)sw * scale;
+    double disp_h = (double)sh * scale;
+    double off_x = (vw - disp_w) * 0.5;
+    double off_y = (vh - disp_h) * 0.5;
+
+    double sx = (px_x - off_x) / scale;
+    double sy = (px_y - off_y) / scale;
+    if (sx < 0.0) sx = 0.0;
+    if (sy < 0.0) sy = 0.0;
+    if (sx > (double)(sw - 1)) sx = (double)(sw - 1);
+    if (sy > (double)(sh - 1)) sy = (double)(sh - 1);
+
+    g_server.pointer_x = wl_fixed_from_double(sx);
+    g_server.pointer_y = wl_fixed_from_double(sy);
+
+    if (atomic_load_explicit(&g_server.input_debug, memory_order_relaxed)) {
+        static uint64_t last_dbg_us = 0;
+        uint64_t now = now_us();
+        if (now - last_dbg_us >= 80000ull) {
+            last_dbg_us = now;
+            LOGI("[INPUT_DBG] raw_vp=(%{public}.1f,%{public}.1f) area_vp=%{public}.1fx%{public}.1f "
+                 "raw_px=(%{public}.1f,%{public}.1f) vp_px=%{public}dx%{public}d surf=%{public}dx%{public}d "
+                 "disp=%{public}.1fx%{public}.1f+(%{public}.1f,%{public}.1f) -> wl=(%{public}.1f,%{public}.1f)",
+                 raw_vp_x, raw_vp_y, area_vp_w, area_vp_h,
+                 px_x, px_y, g_server.viewport_w, g_server.viewport_h, sw, sh,
+                 disp_w, disp_h, off_x, off_y, sx, sy);
+        }
+    }
+}
+
+static void dispatch_input(const struct hd_input_event *event) {
+    if (event->type == HD_IN_VIEWPORT_RESIZE) {
+        int vw = event->a;
+        int vh = event->b;
+        if (vw <= 0 || vh <= 0) return;
+        g_server.viewport_w = vw;
+        g_server.viewport_h = vh;
+        g_server.stat_viewport_w = vw;
+        g_server.stat_viewport_h = vh;
+        int rw = 0, rh = 0;
+        compute_render_size(vw, vh, &rw, &rh);
+        g_server.pending_target_w = rw;
+        g_server.pending_target_h = rh;
+        if (!g_server.has_viewport_configure || wl_list_empty(&g_server.toplevels)) {
+            apply_render_size(rw, rh);
+        } else if (g_server.resize_timer) {
+            wl_event_source_timer_update(g_server.resize_timer, 80);
+        } else {
+            apply_render_size(rw, rh);
+        }
+        return;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t time = (uint32_t)(now.tv_sec * 1000ULL + now.tv_nsec / 1000000);
+    uint32_t serial = wl_display_next_serial(g_server.display);
+    if (event->type == HD_IN_KEY) {
+        if (event->a <= 0 || event->a >= KEY_CNT) return;
+        uint32_t key = (uint32_t)event->a;
+        bool pressed = event->b != 0;
+        if (g_server.keys[key] == pressed) return;
+        uint32_t old_depressed = depressed_modifiers();
+        uint32_t old_locked = g_server.locked_modifiers;
+        g_server.keys[key] = pressed;
+        if (pressed && key == KEY_CAPSLOCK) g_server.locked_modifiers ^= 1u << 1;
+        if (pressed && key == KEY_NUMLOCK) g_server.locked_modifiers ^= 1u << 4;
+        uint32_t depressed = depressed_modifiers();
+        struct wl_resource *keyboard;
+        wl_resource_for_each(keyboard, &g_server.keyboards) {
+            if (!seat_owns_focus(keyboard)) continue;
+            wl_keyboard_send_key(keyboard, serial, time, key,
+                                 pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+            if (depressed != old_depressed || g_server.locked_modifiers != old_locked) {
+                wl_keyboard_send_modifiers(keyboard, serial, depressed, 0, g_server.locked_modifiers, 0);
+            }
+        }
+        return;
+    }
+
+    bool input_debug = atomic_load_explicit(&g_server.input_debug, memory_order_relaxed);
+    if (!g_server.input_surface) {
+        if (event->type == HD_IN_POINTER_AXIS && input_debug) {
+            LOGI("[AXIS_DBG] wl skip reason=no_input_surface entered=%{public}d axis=%{public}d raw_b=%{public}d",
+                 g_server.pointer_entered ? 1 : 0, event->a, event->b);
+        }
+        return;
+    }
+    if (event->type == HD_IN_POINTER_MOVE_PX) {
+        map_pointer_px(event->fx, event->fy, event->raw_vp_x, event->raw_vp_y,
+                       event->area_vp_w, event->area_vp_h);
+    } else if (event->type == HD_IN_POINTER_MOVE) {
+        int sw = g_server.surface_w > 0 ? g_server.surface_w
+                 : (g_server.target_w > 0 ? g_server.target_w : 1920);
+        int sh = g_server.surface_h > 0 ? g_server.surface_h
+                 : (g_server.target_h > 0 ? g_server.target_h : 1080);
+        double sx = event->a * ((double)(sw - 1) / 10000.0);
+        double sy = event->b * ((double)(sh - 1) / 10000.0);
+        g_server.pointer_x = wl_fixed_from_double(sx);
+        g_server.pointer_y = wl_fixed_from_double(sy);
+        if (input_debug) {
+            LOGI("[INPUT_DBG] norm=(%{public}d,%{public}d) surf=%{public}dx%{public}d -> wl=(%{public}.1f,%{public}.1f)",
+                 event->a, event->b, sw, sh, sx, sy);
+        }
+    } else if (event->type == HD_IN_POINTER_BUTTON && input_debug) {
+        LOGI("[INPUT_DBG] btn=0x%{public}x state=%{public}d wl=(%{public}.1f,%{public}.1f) surf=%{public}dx%{public}d vp_px=%{public}dx%{public}d",
+             event->a, event->b,
+             wl_fixed_to_double(g_server.pointer_x), wl_fixed_to_double(g_server.pointer_y),
+             g_server.surface_w, g_server.surface_h, g_server.viewport_w, g_server.viewport_h);
+    }
+    bool entered = g_server.pointer_entered;
+    int total_pointers = 0;
+    int axis_sent = 0;
+    struct wl_resource *pointer;
+    wl_resource_for_each(pointer, &g_server.pointers) {
+        total_pointers++;
+        if (!seat_owns_focus(pointer)) continue;
+        if (event->type == HD_IN_POINTER_LEAVE) {
+            if (entered) {
+                wl_pointer_send_leave(pointer, serial, g_server.input_surface);
+                pointer_frame(pointer);
+            }
+            continue;
+        }
+        struct hd_pointer_motion *motion = wl_resource_get_user_data(pointer);
+        if (!entered) {
+            motion->valid = false;
+            wl_pointer_send_enter(pointer, serial, g_server.input_surface, g_server.pointer_x, g_server.pointer_y);
+        }
+        switch (event->type) {
+            case HD_IN_POINTER_MOVE:
+            case HD_IN_POINTER_MOVE_PX:
+                if (entered) {
+                    if (motion->valid && motion->x == g_server.pointer_x && motion->y == g_server.pointer_y) {
+                        continue;
+                    }
+                    wl_pointer_send_motion(pointer, time, g_server.pointer_x, g_server.pointer_y);
+                    *motion = (struct hd_pointer_motion){.valid = true, .x = g_server.pointer_x, .y = g_server.pointer_y};
+                }
+                break;
+            case HD_IN_POINTER_BUTTON:
+                wl_pointer_send_button(pointer, serial, time, event->a,
+                                       event->b ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+                break;
+            case HD_IN_POINTER_AXIS: {
+                uint32_t axis = event->a ? WL_POINTER_AXIS_HORIZONTAL_SCROLL : WL_POINTER_AXIS_VERTICAL_SCROLL;
+                int ptr_ver = wl_resource_get_version(pointer);
+                int sent_discrete = 0;
+                int discrete = 0;
+                if (ptr_ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION) {
+                    int steps = event->b / 1500;
+                    discrete = steps ? steps : (event->b > 0 ? 1 : -1);
+                    sent_discrete = 1;
+                    wl_pointer_send_axis_source(pointer, WL_POINTER_AXIS_SOURCE_WHEEL);
+                    wl_pointer_send_axis_discrete(pointer, axis, discrete);
+                }
+                double value = event->b / 100.0;
+                wl_pointer_send_axis(pointer, time, axis, wl_fixed_from_double(value));
+                axis_sent++;
+                if (input_debug) {
+                    LOGI("[AXIS_DBG] wl send ptr=%{public}p ver=%{public}d entered=%{public}d surf=%{public}p "
+                         "axis=%{public}u raw_b=%{public}d sent_discrete=%{public}d discrete=%{public}d val=%{public}.2f",
+                         (void *)pointer, ptr_ver, entered ? 1 : 0, (void *)g_server.input_surface,
+                         axis, event->b, sent_discrete, discrete, value);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        pointer_frame(pointer);
+    }
+    if (event->type == HD_IN_POINTER_AXIS && axis_sent == 0 && input_debug) {
+        LOGI("[AXIS_DBG] wl skip reason=%{public}s total_ptrs=%{public}d entered=%{public}d surf=%{public}p axis=%{public}d raw_b=%{public}d",
+             total_pointers == 0 ? "no_wl_pointer" : "no_focused_wl_pointer",
+             total_pointers, entered ? 1 : 0, (void *)g_server.input_surface, event->a, event->b);
+    }
+    g_server.pointer_entered = event->type != HD_IN_POINTER_LEAVE;
+}
+
+static int input_ready(int fd, uint32_t mask, void *data) {
+    (void)mask; (void)data;
+    struct hd_input_event input;
+    while (g_server.running && recv(fd, &input, sizeof(input), MSG_DONTWAIT) == sizeof(input)) {
+        dispatch_input(&input);
+    }
+    if (!g_server.running) wl_display_terminate(g_server.display);
+    return 0;
+}
+
+static int open_seat_keymap(const char *files_dir) {
+    char path[PATH_MAX];
+    if (!files_dir || snprintf(path, sizeof(path), "%s/.keymap-XXXXXX", files_dir) >= sizeof(path)) return -1;
+    int fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0) return -1;
+    unlink(path);
+    size_t size = sizeof(_tmp_keymap_xkb) + 1;
+    if (ftruncate(fd, size) == 0) {
+        void *map = mmap(NULL, size, PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map != MAP_FAILED) {
+            memcpy(map, _tmp_keymap_xkb, sizeof(_tmp_keymap_xkb));
+            munmap(map, size);
+            return fd;
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+static void seat_resource_destroy(struct wl_resource *resource) {
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
+static void seat_pointer_destroy(struct wl_resource *resource) {
+    seat_resource_destroy(resource);
+    free(wl_resource_get_user_data(resource));
+}
+
+static void pointer_set_cursor(struct wl_client *client, struct wl_resource *resource,
+                               uint32_t serial, struct wl_resource *surface, int32_t x, int32_t y) {
+    (void)client; (void)resource; (void)serial; (void)surface; (void)x; (void)y;
+}
+
+static const struct wl_pointer_interface pointer_implementation = {
+    .set_cursor = pointer_set_cursor,
+    .release = destroy_resource,
+};
+
+static const struct wl_keyboard_interface keyboard_implementation = {
+    .release = destroy_resource,
+};
+
+static const struct wl_touch_interface touch_implementation = {
+    .release = destroy_resource,
+};
+
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
-    (void)resource;
-    struct wl_resource *res = wl_resource_create(client, &wl_pointer_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    struct hd_pointer_motion *motion = calloc(1, sizeof(*motion));
+    struct wl_resource *res = motion ? wl_resource_create(client, &wl_pointer_interface,
+                                                          wl_resource_get_version(resource), id) : NULL;
+    if (!res) {
+        free(motion);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &pointer_implementation, motion, seat_pointer_destroy);
+    wl_list_insert(&g_server.pointers, wl_resource_get_link(res));
+    if (g_server.pointer_entered && seat_owns_focus(res)) {
+        wl_pointer_send_enter(res, wl_display_next_serial(g_server.display), g_server.input_surface,
+                              g_server.pointer_x, g_server.pointer_y);
+        pointer_frame(res);
+    }
 }
 
 static void seat_get_keyboard(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
-    (void)resource;
-    struct wl_resource *res = wl_resource_create(client, &wl_keyboard_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    struct wl_resource *res = wl_resource_create(client, &wl_keyboard_interface, wl_resource_get_version(resource), id);
+    if (!res) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &keyboard_implementation, NULL, seat_resource_destroy);
+    wl_list_insert(&g_server.keyboards, wl_resource_get_link(res));
+    wl_keyboard_send_keymap(res, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, g_server.keymap_fd,
+                            sizeof(_tmp_keymap_xkb) + 1);
+    if (wl_resource_get_version(res) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION) {
+        wl_keyboard_send_repeat_info(res, 30, 350);
+    }
+    if (seat_owns_focus(res)) keyboard_enter(res, wl_display_next_serial(g_server.display));
 }
 
 static void seat_get_touch(struct wl_client *client, struct wl_resource *resource, uint32_t id) {
-    (void)resource;
-    struct wl_resource *res = wl_resource_create(client, &wl_touch_interface, 1, id);
-    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    struct wl_resource *res = wl_resource_create(client, &wl_touch_interface, wl_resource_get_version(resource), id);
+    if (!res) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(res, &touch_implementation, NULL, NULL);
 }
 
 static void seat_release(struct wl_client *client, struct wl_resource *resource) {
@@ -633,12 +1503,23 @@ static void seat_bind(struct wl_client *client, void *data, uint32_t version, ui
 }
 
 /* === wl_output callbacks === */
+static void output_resource_destroy(struct wl_resource *resource) {
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
 static void output_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     (void)data;
     struct wl_resource *resource = wl_resource_create(client, &wl_output_interface, version < 2 ? version : 2, id);
-    wl_resource_set_implementation(resource, NULL, NULL, NULL);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, NULL, NULL, output_resource_destroy);
+    wl_list_insert(&g_server.outputs, wl_resource_get_link(resource));
+    int ow = g_server.target_w > 0 ? g_server.target_w : 1920;
+    int oh = g_server.target_h > 0 ? g_server.target_h : 1080;
     wl_output_send_geometry(resource, 0, 0, 300, 200, WL_OUTPUT_SUBPIXEL_NONE, "Huawei", "MateBook", WL_OUTPUT_TRANSFORM_NORMAL);
-    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, 2880, 1920, 60000);
+    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, ow, oh, 60000);
     if (version >= 2) {
         wl_output_send_scale(resource, 1);
         wl_output_send_done(resource);
@@ -1030,7 +1911,9 @@ static void *tcp_receiver_thread_func(void *arg) {
         close(listen_fd);
         return NULL;
     }
+    pthread_mutex_lock(&g_server.input_mutex);
     g_server.tcp_listen_fd = listen_fd;
+    pthread_mutex_unlock(&g_server.input_mutex);
     LOGI("tcp_receiver listening on 127.0.0.1:8345");
 
     uint8_t *rx_buf = NULL;
@@ -1046,6 +1929,9 @@ static void *tcp_receiver_thread_func(void *arg) {
         }
         LOGI("tcp_receiver: client connected from %{public}s:%{public}d",
              inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port));
+        pthread_mutex_lock(&g_server.input_mutex);
+        g_server.tcp_client_fd = client_fd;
+        pthread_mutex_unlock(&g_server.input_mutex);
         int nodelay = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         g_server.client_count++;
@@ -1153,70 +2039,24 @@ static void *tcp_receiver_thread_func(void *arg) {
 
 client_done:
         LOGI("tcp_receiver: client disconnected");
+        pthread_mutex_lock(&g_server.input_mutex);
         close(client_fd);
+        g_server.tcp_client_fd = -1;
+        pthread_mutex_unlock(&g_server.input_mutex);
         if (g_server.client_count > 0) g_server.client_count--;
     }
 
     free(rx_buf);
+    pthread_mutex_lock(&g_server.input_mutex);
     close(listen_fd);
     g_server.tcp_listen_fd = -1;
+    pthread_mutex_unlock(&g_server.input_mutex);
     return NULL;
 }
 
-/* === TCP Input Server (listens on 127.0.0.1:8346; standalone hd_compositor connects in) === */
-static void *input_server_thread_func(void *arg) {
-    (void)arg;
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd < 0) {
-        LOGE("input_server socket failed: %{public}s", strerror(errno));
-        return NULL;
-    }
-    int opt = 1;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = inet_addr("127.0.0.1");
-    sin.sin_port = htons(8346);
-
-    if (bind(listen_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0 || listen(listen_fd, 4) < 0) {
-        LOGE("input_server bind/listen 8346 failed: %{public}s", strerror(errno));
-        close(listen_fd);
-        return NULL;
-    }
-    g_server.input_listen_fd = listen_fd;
-    LOGI("input_server listening on 127.0.0.1:8346");
-
-    while (g_server.running) {
-        struct sockaddr_in caddr;
-        socklen_t clen = sizeof(caddr);
-        int cfd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
-        if (cfd < 0) {
-            if (!g_server.running) break;
-            continue;
-        }
-        int nodelay = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        LOGI("input_server: compositor connected from %{public}s:%{public}d (fd=%{public}d)",
-             inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port), cfd);
-
-        pthread_mutex_lock(&g_server.input_mutex);
-        if (g_server.input_fd >= 0) {
-            close(g_server.input_fd);
-        }
-        g_server.input_fd = cfd;
-        pthread_mutex_unlock(&g_server.input_mutex);
-    }
-
-    close(listen_fd);
-    g_server.input_listen_fd = -1;
-    return NULL;
-}
-
-/* === Compositor Background Thread === */
 static void *compositor_thread_func(void *arg) {
     (void)arg;
+    raise_thread_qos("compositor");
     LOGI("hd_compositor thread starting event loop");
     wl_display_run(g_server.display);
     LOGI("hd_compositor thread exited event loop");
@@ -1224,40 +2064,107 @@ static void *compositor_thread_func(void *arg) {
 }
 
 /* === Public API === */
-int hd_compositor_start(const char *files_dir, const char *socket_name, const char *abstract_name) {
-    if (g_server.running) {
-        LOGW("hd_compositor already running");
-        return 0;
+static void destroy_display(void) {
+    if (g_server.abs_source) {
+        wl_event_source_remove(g_server.abs_source);
+        g_server.abs_source = NULL;
     }
+    if (g_server.input_source) {
+        wl_event_source_remove(g_server.input_source);
+        g_server.input_source = NULL;
+    }
+    if (g_server.resize_timer) {
+        wl_event_source_remove(g_server.resize_timer);
+        g_server.resize_timer = NULL;
+    }
+    if (g_server.bg_frame_timer) {
+        wl_event_source_remove(g_server.bg_frame_timer);
+        g_server.bg_frame_timer = NULL;
+    }
+    g_server.bg_frame_timer_armed = false;
+    int *fds[] = {&g_server.abs_fd, &g_server.input_read_fd, &g_server.input_write_fd, &g_server.keymap_fd};
+    for (size_t i = 0; i < sizeof(fds) / sizeof(*fds); i++) {
+        if (*fds[i] >= 0) close(*fds[i]);
+        *fds[i] = -1;
+    }
+    wl_display_destroy_clients(g_server.display);
+    wl_display_destroy(g_server.display);
+    g_server.display = NULL;
+    g_server.socket_path[0] = '\0';
+    g_server.abstract_name[0] = '\0';
+}
+
+int hd_compositor_start(const char *files_dir, const char *socket_name, const char *abstract_name,
+                        bool external_frames) {
+    if (g_server.running) return 0;
 
     signal(SIGPIPE, SIG_IGN);
-    pthread_mutex_init(&g_server.window_mutex, NULL);
-    pthread_mutex_init(&g_server.input_mutex, NULL);
-    g_server.input_fd = -1;
-
-    g_server.display = wl_display_create();
-    if (!g_server.display) {
-        LOGE("wl_display_create failed");
-        return -1;
+    wl_list_init(&g_server.pointers);
+    wl_list_init(&g_server.keyboards);
+    wl_list_init(&g_server.toplevels);
+    wl_list_init(&g_server.outputs);
+    wl_list_init(&g_server.surfaces);
+    g_server.bg_frame_timer_armed = false;
+    g_server.input_surface = NULL;
+    g_server.pointer_entered = false;
+    g_server.pointer_x = 0;
+    g_server.pointer_y = 0;
+    memset(g_server.keys, 0, sizeof(g_server.keys));
+    g_server.locked_modifiers = 0;
+    g_server.frame_count = 0;
+    g_server.last_width = 0;
+    g_server.last_height = 0;
+    g_server.surface_w = 0;
+    g_server.surface_h = 0;
+    g_server.viewport_w = atomic_load(&g_server.stat_viewport_w);
+    g_server.viewport_h = atomic_load(&g_server.stat_viewport_h);
+    g_server.target_w = 0;
+    g_server.target_h = 0;
+    g_server.pending_target_w = 0;
+    g_server.pending_target_h = 0;
+    g_server.has_viewport_configure = false;
+    if (g_server.viewport_w > 0 && g_server.viewport_h > 0) {
+        compute_render_size(g_server.viewport_w, g_server.viewport_h, &g_server.target_w, &g_server.target_h);
+        g_server.stat_target_w = g_server.target_w;
+        g_server.stat_target_h = g_server.target_h;
+        g_server.has_viewport_configure = true;
     }
 
+    LOGI("System font check: /system/fonts/HarmonyOS_Sans_SC.ttf R_OK=%{public}d",
+         access("/system/fonts/HarmonyOS_Sans_SC.ttf", R_OK) == 0 ? 1 : 0);
+
+    g_server.display = wl_display_create();
+    if (!g_server.display) return -errno;
     g_server.loop = wl_display_get_event_loop(g_server.display);
-    if (!g_server.loop) {
-        LOGE("wl_display_get_event_loop failed");
-        wl_display_destroy(g_server.display);
-        g_server.display = NULL;
-        return -1;
+
+    int fds[2];
+    g_server.keymap_fd = open_seat_keymap(files_dir);
+    if (g_server.keymap_fd < 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) < 0) {
+        int error = errno;
+        destroy_display();
+        return -error;
+    }
+    g_server.input_read_fd = fds[0];
+    g_server.input_write_fd = fds[1];
+    g_server.input_source = wl_event_loop_add_fd(g_server.loop, fds[0], WL_EVENT_READABLE, input_ready, NULL);
+    g_server.resize_timer = wl_event_loop_add_timer(g_server.loop, resize_timer_cb, NULL);
+    g_server.bg_frame_timer = wl_event_loop_add_timer(g_server.loop, bg_frame_timer_cb, NULL);
+    if (!g_server.input_source) {
+        int error = errno;
+        destroy_display();
+        return -error;
     }
 
     if (files_dir && socket_name) {
         setenv("XDG_RUNTIME_DIR", files_dir, 1);
         if (wl_display_add_socket(g_server.display, socket_name) < 0) {
-            LOGW("wl_display_add_socket(%{public}s) failed: %{public}s", socket_name, strerror(errno));
-        } else {
-            snprintf(g_server.socket_path, sizeof(g_server.socket_path), "%s/%s", files_dir, socket_name);
-            chmod(g_server.socket_path, 0777);
-            LOGI("Filesystem socket listening at %{public}s", g_server.socket_path);
+            int error = errno;
+            LOGE("wl_display_add_socket(%{public}s) failed: %{public}s", socket_name, strerror(error));
+            destroy_display();
+            return -error;
         }
+        snprintf(g_server.socket_path, sizeof(g_server.socket_path), "%s/%s", files_dir, socket_name);
+        LOGI("Filesystem socket listening at %{public}s", g_server.socket_path);
     }
 
     if (abstract_name && strlen(abstract_name) > 0) {
@@ -1299,15 +2206,15 @@ int hd_compositor_start(const char *files_dir, const char *socket_name, const ch
     g_server.running = true;
     int rc = pthread_create(&g_server.thread, NULL, compositor_thread_func, NULL);
     if (rc != 0) {
-        LOGE("pthread_create failed: %{public}s", strerror(rc));
         g_server.running = false;
-        return -1;
+        destroy_display();
+        return -rc;
     }
 
-    pthread_create(&g_server.present_thread, NULL, present_thread_func, NULL);
-    pthread_create(&g_server.tcp_thread, NULL, tcp_receiver_thread_func, NULL);
-    pthread_create(&g_server.input_thread, NULL, input_server_thread_func, NULL);
-
+    if (external_frames) {
+        g_server.present_started = pthread_create(&g_server.present_thread, NULL, present_thread_func, NULL) == 0;
+        g_server.tcp_started = pthread_create(&g_server.tcp_thread, NULL, tcp_receiver_thread_func, NULL) == 0;
+    }
     LOGI("hd_compositor started successfully");
     return 0;
 }
@@ -1315,59 +2222,36 @@ int hd_compositor_start(const char *files_dir, const char *socket_name, const ch
 void hd_compositor_stop(void) {
     if (!g_server.running) return;
 
-    LOGI("hd_compositor stopping");
+    pthread_mutex_lock(&g_server.input_mutex);
     g_server.running = false;
+    const struct hd_input_event wake = {0};
+    send(g_server.input_write_fd, &wake, sizeof(wake), MSG_NOSIGNAL);
+    if (g_server.tcp_listen_fd >= 0) shutdown(g_server.tcp_listen_fd, SHUT_RDWR);
+    if (g_server.tcp_client_fd >= 0) shutdown(g_server.tcp_client_fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_server.input_mutex);
 
-    if (g_server.display) {
-        wl_display_terminate(g_server.display);
-    }
-
-    if (g_server.tcp_listen_fd >= 0) {
-        shutdown(g_server.tcp_listen_fd, SHUT_RDWR);
-        close(g_server.tcp_listen_fd);
-        g_server.tcp_listen_fd = -1;
-    }
-    if (g_server.input_listen_fd >= 0) {
-        shutdown(g_server.input_listen_fd, SHUT_RDWR);
-        close(g_server.input_listen_fd);
-        g_server.input_listen_fd = -1;
-    }
-    pthread_join(g_server.tcp_thread, NULL);
     pthread_mutex_lock(&g_shadow.mtx);
     pthread_cond_broadcast(&g_shadow.cv);
     pthread_mutex_unlock(&g_shadow.mtx);
-    pthread_join(g_server.present_thread, NULL);
-    pthread_join(g_server.input_thread, NULL);
+    if (g_server.tcp_started) pthread_join(g_server.tcp_thread, NULL);
+    if (g_server.present_started) pthread_join(g_server.present_thread, NULL);
+    g_server.tcp_started = false;
+    g_server.present_started = false;
 
     pthread_join(g_server.thread, NULL);
-
-    if (g_server.abs_source) {
-        wl_event_source_remove(g_server.abs_source);
-        g_server.abs_source = NULL;
-    }
-    if (g_server.abs_fd >= 0) {
-        close(g_server.abs_fd);
-        g_server.abs_fd = -1;
-    }
-
-    if (g_server.display) {
-        wl_display_destroy(g_server.display);
-        g_server.display = NULL;
-    }
-
-    pthread_mutex_lock(&g_server.input_mutex);
-    if (g_server.input_fd >= 0) {
-        close(g_server.input_fd);
-        g_server.input_fd = -1;
-    }
-    pthread_mutex_unlock(&g_server.input_mutex);
-    pthread_mutex_destroy(&g_server.input_mutex);
-    pthread_mutex_destroy(&g_server.window_mutex);
+    pthread_mutex_lock(&g_server.window_mutex);
+    nw_mmap_cache_clear_locked();
+    pthread_mutex_unlock(&g_server.window_mutex);
+    destroy_display();
+    pthread_mutex_lock(&capture_mutex);
+    capture_until = 0;
+    pthread_mutex_unlock(&capture_mutex);
     LOGI("hd_compositor stopped");
 }
 
 void hd_compositor_set_window(OHNativeWindow *window) {
     pthread_mutex_lock(&g_server.window_mutex);
+    nw_mmap_cache_clear_locked();
     g_server.window = window;
     g_server.buf_w = 0;
     g_server.buf_h = 0;
@@ -1390,35 +2274,65 @@ void hd_compositor_get_stats(hd_compositor_stats_t *stats) {
     stats->frame_count = g_server.frame_count;
     stats->last_width = g_server.last_width;
     stats->last_height = g_server.last_height;
+    stats->viewport_width = g_server.stat_viewport_w;
+    stats->viewport_height = g_server.stat_viewport_h;
+    stats->target_width = g_server.stat_target_w;
+    stats->target_height = g_server.stat_target_h;
     stats->client_count = g_server.client_count;
     strncpy(stats->socket_path, g_server.socket_path, sizeof(stats->socket_path) - 1);
     strncpy(stats->abstract_name, g_server.abstract_name, sizeof(stats->abstract_name) - 1);
 }
 
-struct __attribute__((packed)) hd_input_pkt {
-    uint32_t magic;
-    uint32_t type;
-    int32_t  a;
-    int32_t  b;
-};
-
-void hd_compositor_send_input(uint32_t type, int32_t a, int32_t b) {
-    if (!g_server.running) return;
-    struct hd_input_pkt pkt = {
-        .magic = 0x4844494Eu,
-        .type = type,
-        .a = a,
-        .b = b,
-    };
-
+static void queue_event(const struct hd_input_event *event) {
     pthread_mutex_lock(&g_server.input_mutex);
-    if (g_server.input_fd >= 0) {
-        ssize_t n = send(g_server.input_fd, &pkt, sizeof(pkt), MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            LOGW("input_server: send failed (%{public}s), closing client", strerror(errno));
-            close(g_server.input_fd);
-            g_server.input_fd = -1;
-        }
+    if (g_server.running && send(g_server.input_write_fd, event, sizeof(*event), MSG_NOSIGNAL) < 0) {
+        LOGW("Wayland input queue send failed: %{public}s", strerror(errno));
     }
     pthread_mutex_unlock(&g_server.input_mutex);
+}
+
+void hd_compositor_set_viewport(int pixel_w, int pixel_h) {
+    if (pixel_w <= 0 || pixel_h <= 0) return;
+    g_server.stat_viewport_w = pixel_w;
+    g_server.stat_viewport_h = pixel_h;
+    struct hd_input_event event;
+    memset(&event, 0, sizeof(event));
+    event.type = HD_IN_VIEWPORT_RESIZE;
+    event.a = pixel_w;
+    event.b = pixel_h;
+    queue_event(&event);
+}
+
+void hd_compositor_send_pointer_move(double px_x, double px_y,
+                                     double raw_vp_x, double raw_vp_y,
+                                     double area_vp_w, double area_vp_h) {
+    struct hd_input_event event;
+    memset(&event, 0, sizeof(event));
+    event.type = HD_IN_POINTER_MOVE_PX;
+    event.fx = px_x;
+    event.fy = px_y;
+    event.raw_vp_x = raw_vp_x;
+    event.raw_vp_y = raw_vp_y;
+    event.area_vp_w = area_vp_w;
+    event.area_vp_h = area_vp_h;
+    queue_event(&event);
+}
+
+void hd_compositor_set_input_debug(bool enabled) {
+    atomic_store(&g_server.input_debug, enabled);
+    LOGI("Pointer input debug logging %{public}s", enabled ? "ENABLED" : "DISABLED");
+}
+
+void hd_compositor_send_input(uint32_t type, int32_t a, int32_t b) {
+    if (type == HD_IN_POINTER_AXIS &&
+        atomic_load_explicit(&g_server.input_debug, memory_order_relaxed)) {
+        LOGI("[AXIS_DBG] native recv HD_IN_POINTER_AXIS axis=%{public}d val=%{public}d running=%{public}d",
+             a, b, g_server.running ? 1 : 0);
+    }
+    struct hd_input_event event;
+    memset(&event, 0, sizeof(event));
+    event.type = type;
+    event.a = a;
+    event.b = b;
+    queue_event(&event);
 }

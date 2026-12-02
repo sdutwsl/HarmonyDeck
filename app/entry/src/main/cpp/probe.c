@@ -454,3 +454,98 @@ const char *hd_run_probes(const char *files_dir, const char *lib_dir) {
     REPORT("dlopen copy of app lib", h != NULL, "%s", h ? "" : dlerror());
     return g_out;
 }
+
+/* ===== M0: can this HAP run a JIT (anonymous writable+executable code) in-process? ===== */
+struct m0_thread_arg { void *code; int ret; };
+static void *m0_thread(void *a) {
+    struct m0_thread_arg *t = a;
+    t->ret = run_code(t->code);
+    return NULL;
+}
+
+static int m0_write_and_run(void *p) {
+    memcpy(p, code42, sizeof code42);
+    return run_code(p);
+}
+
+const char *hd_run_m0(void) {
+    g_len = 0;
+    int pass = 0, total = 0;
+#define M0(name, ok, fmt, ...) do { total++; if (ok) pass++; REPORT(name, ok, fmt, ##__VA_ARGS__); } while (0)
+    char ctx[128] = {0};
+    int cf = open("/proc/self/attr/current", O_RDONLY);
+    if (cf >= 0) { read(cf, ctx, sizeof ctx - 1); close(cf); }
+    outf("M0 pid=%d uid=%d selinux=%s\n", getpid(), getuid(), ctx);
+
+    /* 1. anonymous RWX, write then execute (FEX / box64 code cache) */
+    errno = 0;
+    void *a = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int ra = a == MAP_FAILED ? -1 : m0_write_and_run(a);
+    M0("anon RWX write+exec", ra == 42, "map=%s ret=%d", a == MAP_FAILED ? strerror(errno) : "ok", ra);
+
+    /* 2. anonymous RW -> mprotect RX -> execute */
+    void *b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(b, code42, sizeof code42);
+    errno = 0;
+    int mb = mprotect(b, 4096, PROT_READ | PROT_EXEC);
+    int rb = mb ? -1 : run_code(b);
+    M0("anon RW->RX exec", mb == 0 && rb == 42, "mprotect=%d(%s) ret=%d", mb, mb ? strerror(errno) : "", rb);
+
+    /* 3. W^X toggling on one page: RX -> RW, rewrite -> RX, execute again */
+    int mc1 = mb ? -1 : mprotect(b, 4096, PROT_READ | PROT_WRITE);
+    int mc2 = -1, rc = -1;
+    if (mc1 == 0) {
+        memcpy(b, code42, sizeof code42);
+        mc2 = mprotect(b, 4096, PROT_READ | PROT_EXEC);
+        rc = mc2 ? -1 : run_code(b);
+    }
+    M0("RX->RW->RX rewrite+exec", rc == 42, "rw=%d rx=%d ret=%d", mc1, mc2, rc);
+
+    /* 4. anonymous RW -> mprotect RWX */
+    void *d = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    errno = 0;
+    int md = mprotect(d, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+    int rd = md ? -1 : m0_write_and_run(d);
+    M0("anon RW->RWX write+exec", rd == 42, "mprotect=%d(%s) ret=%d", md, md ? strerror(errno) : "", rd);
+
+    /* 5. large code cache: 256 MB RWX reserve, run code at its last page */
+    size_t big = 256u << 20;
+    errno = 0;
+    uint8_t *e = mmap(0, big, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    int re = e == MAP_FAILED ? -1 : m0_write_and_run(e + big - 4096);
+    M0("256MB RWX reserve+exec", re == 42, "map=%s ret=%d", e == MAP_FAILED ? strerror(errno) : "ok", re);
+    if (e != MAP_FAILED) munmap(e, big);
+
+    /* 6. fixed-address RWX (translators place code at chosen addresses) */
+    errno = 0;
+    void *f = mmap((void *)0x140000000ULL, 0x10000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    int rf = f == MAP_FAILED ? -1 : m0_write_and_run(f);
+    M0("MAP_FIXED RWX exec", rf == 42, "map=%s ret=%d", f == MAP_FAILED ? strerror(errno) : "ok", rf);
+    if (f != MAP_FAILED) munmap(f, 0x10000);
+
+    /* 7. code written by one thread, executed by another */
+    struct m0_thread_arg t = { a == MAP_FAILED ? NULL : a, -1 };
+    if (t.code) {
+        pthread_t th;
+        pthread_create(&th, NULL, m0_thread, &t);
+        pthread_join(th, NULL);
+    }
+    M0("exec from second thread", t.ret == 42, "ret=%d", t.ret);
+
+    /* 8. file-backed executable mapping (expected to stay forbidden even with the ACL) */
+    int mfd = (int)syscall(SYS_memfd_create, "m0", 0);
+    int file_x_errno = -1;
+    if (mfd >= 0 && ftruncate(mfd, 4096) == 0) {
+        errno = 0;
+        void *g = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, mfd, 0);
+        file_x_errno = g == MAP_FAILED ? errno : 0;
+        if (g != MAP_FAILED) munmap(g, 4096);
+    }
+    if (mfd >= 0) close(mfd);
+    outf("info: file-backed RX mmap errno=%d (%s)\n", file_x_errno, file_x_errno > 0 ? strerror(file_x_errno) : "allowed");
+
+    outf("M0 RESULT: %d/%d %s\n", pass, total, pass == total ? "PASS" : "FAIL");
+#undef M0
+    return g_out;
+}

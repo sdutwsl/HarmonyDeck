@@ -4,14 +4,19 @@ import { common } from '@kit.AbilityKit';
 import native, { CompositorStats } from 'libharmonydeck.so';
 
 const DOMAIN = 0x0000;
-const HD_IN_POINTER_MOVE = 1;
 const HD_IN_POINTER_BUTTON = 2;
 const HD_IN_POINTER_AXIS = 3;
 const HD_IN_KEY = 4;
+const HD_IN_POINTER_LEAVE = 5;
 const BTN_LEFT = 0x110;
 const BTN_RIGHT = 0x111;
 const BTN_MIDDLE = 0x112;
-const EVDEV_KEY_ENTER = 28;
+
+enum PointerMoveMode {
+  Throttled,
+  Immediate,
+  IfChanged,
+}
 
 function ohosKeyToLinuxEvdev(code: number): number {
   switch (code) {
@@ -99,12 +104,35 @@ function ohosKeyToLinuxEvdev(code: number): number {
     case 2099: return 68;  // F10
     case 2100: return 87;  // F11
     case 2101: return 88;  // F12
-    case 2119: return 28;  // NUMPAD_ENTER
+    case 2102: return 69;  // NUM_LOCK
+    case 2103: return 82;  // NUMPAD_0
+    case 2104: return 79;  // NUMPAD_1
+    case 2105: return 80;  // NUMPAD_2
+    case 2106: return 81;  // NUMPAD_3
+    case 2107: return 75;  // NUMPAD_4
+    case 2108: return 76;  // NUMPAD_5
+    case 2109: return 77;  // NUMPAD_6
+    case 2110: return 71;  // NUMPAD_7
+    case 2111: return 72;  // NUMPAD_8
+    case 2112: return 73;  // NUMPAD_9
+    case 2113: return 98;  // NUMPAD_DIVIDE
+    case 2114: return 55;  // NUMPAD_MULTIPLY
+    case 2115: return 74;  // NUMPAD_SUBTRACT
+    case 2116: return 78;  // NUMPAD_ADD
+    case 2117: return 83;  // NUMPAD_DOT
+    case 2119: return 96;  // NUMPAD_ENTER
     default: return 0;
   }
 }
 
 class DeckXComponentController extends XComponentController {
+  private onSurfaceResize: (w: number, h: number, ox: number, oy: number) => void;
+
+  constructor(onSurfaceResize: (w: number, h: number, ox: number, oy: number) => void) {
+    super();
+    this.onSurfaceResize = onSurfaceResize;
+  }
+
   onSurfaceCreated(surfaceId: string): void {
     hilog.info(DOMAIN, 'HarmonyDeck', '[XC] onSurfaceCreated surfaceId=%{public}s', surfaceId);
     try {
@@ -112,11 +140,26 @@ class DeckXComponentController extends XComponentController {
     } catch (e) {
       hilog.error(DOMAIN, 'HarmonyDeck', 'createRenderer failed: %{public}s', JSON.stringify(e));
     }
+    try {
+      const rect = this.getXComponentSurfaceRect();
+      if (rect && rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
+        hilog.info(DOMAIN, 'HarmonyDeck', '[XC] initial surfaceRect w=%{public}d h=%{public}d ox=%{public}d oy=%{public}d',
+          rect.surfaceWidth, rect.surfaceHeight, rect.offsetX ?? 0, rect.offsetY ?? 0);
+        this.onSurfaceResize(rect.surfaceWidth, rect.surfaceHeight, rect.offsetX ?? 0, rect.offsetY ?? 0);
+      }
+    } catch (_e) {
+      // onSurfaceChanged will follow with exact dimensions
+    }
   }
 
   onSurfaceChanged(surfaceId: string, rect: SurfaceRect): void {
-    hilog.info(DOMAIN, 'HarmonyDeck', '[XC] onSurfaceChanged w=%{public}d h=%{public}d',
-      rect.surfaceWidth, rect.surfaceHeight);
+    const ox = rect.offsetX ?? 0;
+    const oy = rect.offsetY ?? 0;
+    hilog.info(DOMAIN, 'HarmonyDeck', '[XC] onSurfaceChanged w=%{public}d h=%{public}d ox=%{public}d oy=%{public}d',
+      rect.surfaceWidth, rect.surfaceHeight, ox, oy);
+    if (rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
+      this.onSurfaceResize(rect.surfaceWidth, rect.surfaceHeight, ox, oy);
+    }
   }
 
   onSurfaceDestroyed(surfaceId: string): void {
@@ -132,37 +175,72 @@ class DeckXComponentController extends XComponentController {
 @Entry
 @Component
 struct Index {
-  @State output: string = 'HarmonyDeck M4 Ready';
+  @State output: string = 'HarmonyDeck Ready';
   @State showHud: boolean = false;
+  @StorageLink('inputDebug') inputDebug: boolean = false;
   @State stats: CompositorStats = {
     running: false,
     frameCount: 0,
-    lastWidth: 1920,
-    lastHeight: 1080,
+    lastWidth: 0,
+    lastHeight: 0,
+    viewportWidth: 0,
+    viewportHeight: 0,
+    targetWidth: 0,
+    targetHeight: 0,
     clientCount: 0,
     socketPath: '',
     abstractName: '',
   };
-  controller: DeckXComponentController = new DeckXComponentController();
+  private xcAreaVpW: number = 0;
+  private xcAreaVpH: number = 0;
+  private surfacePxW: number = 0;
+  private surfacePxH: number = 0;
+  private surfaceOffsetX: number = 0;
+  private surfaceOffsetY: number = 0;
   private statsTimer: number = -1;
-  private xcWidth: number = 1920;
-  private xcHeight: number = 1080;
-  private mouseLeftActive: boolean = false;
+  private touchId: number = -1;
+  private pressedButtons: Set<number> = new Set<number>();
   private lastMoveTs: number = 0;
+  private lastMovePxX: number = Number.NaN;
+  private lastMovePxY: number = Number.NaN;
   private pressedKeys: Set<number> = new Set<number>();
-  private lastEnterDownTs: number = 0;
+  controller: DeckXComponentController = new DeckXComponentController(
+    (w: number, h: number, ox: number, oy: number) => {
+      this.surfacePxW = w;
+      this.surfacePxH = h;
+      this.surfaceOffsetX = ox;
+      this.surfaceOffsetY = oy;
+      native.setViewportSize(Math.round(w), Math.round(h));
+    }
+  );
 
-  private sendNormPointerMove(x: number, y: number, force: boolean = false): void {
+  private sendPointerMove(xVp: number, yVp: number, mode: PointerMoveMode): void {
     const now = Date.now();
-    if (!force && now - this.lastMoveTs < 16) {
+    if (mode === PointerMoveMode.Throttled && now - this.lastMoveTs < 8) {
+      return;
+    }
+    let pxX: number;
+    let pxY: number;
+    if (this.xcAreaVpW > 0 && this.xcAreaVpH > 0 && this.surfacePxW > 0 && this.surfacePxH > 0) {
+      pxX = (xVp / this.xcAreaVpW) * this.surfacePxW - this.surfaceOffsetX;
+      pxY = (yVp / this.xcAreaVpH) * this.surfacePxH - this.surfaceOffsetY;
+    } else {
+      pxX = vp2px(xVp) - this.surfaceOffsetX;
+      pxY = vp2px(yVp) - this.surfaceOffsetY;
+    }
+    if (mode === PointerMoveMode.IfChanged && Math.hypot(pxX - this.lastMovePxX, pxY - this.lastMovePxY) <= 1) {
       return;
     }
     this.lastMoveTs = now;
-    const w = this.xcWidth > 0 ? this.xcWidth : 1920;
-    const h = this.xcHeight > 0 ? this.xcHeight : 1080;
-    const nx = Math.max(0, Math.min(10000, Math.round((x / w) * 10000)));
-    const ny = Math.max(0, Math.min(10000, Math.round((y / h) * 10000)));
-    native.sendInputEvent(HD_IN_POINTER_MOVE, nx, ny);
+    this.lastMovePxX = pxX;
+    this.lastMovePxY = pxY;
+    native.sendPointerMove(pxX, pxY, xVp, yVp, this.xcAreaVpW, this.xcAreaVpH);
+  }
+
+  private leavePointer(): void {
+    this.lastMovePxX = Number.NaN;
+    this.lastMovePxY = Number.NaN;
+    native.sendInputEvent(HD_IN_POINTER_LEAVE, 0, 0);
   }
 
   private handleKeyEvent(event: KeyEvent): void {
@@ -175,32 +253,26 @@ struct Index {
     } else {
       this.pressedKeys.delete(evdev);
     }
-    if (evdev === EVDEV_KEY_ENTER) {
-      if (pressed) {
-        this.lastEnterDownTs = Date.now();
-      } else if (Date.now() - this.lastEnterDownTs > 500) {
-        native.sendInputEvent(HD_IN_KEY, EVDEV_KEY_ENTER, 1);
-      }
-    }
     native.sendInputEvent(HD_IN_KEY, evdev, pressed ? 1 : 0);
   }
 
-  private releasePressedKeys(): void {
-    if (this.pressedKeys.size === 0) return;
+  private releaseInput(): void {
     this.pressedKeys.forEach((code: number) => {
       native.sendInputEvent(HD_IN_KEY, code, 0);
     });
     this.pressedKeys.clear();
-  }
-
-  private getAspect(): number {
-    if (this.stats.lastWidth > 0 && this.stats.lastHeight > 0) {
-      return this.stats.lastWidth / this.stats.lastHeight;
+    this.pressedButtons.forEach((button: number) => {
+      native.sendInputEvent(HD_IN_POINTER_BUTTON, button, 0);
+    });
+    this.pressedButtons.clear();
+    if (this.touchId !== -1) {
+      native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 0);
+      this.touchId = -1;
     }
-    return 16 / 9;
+    this.leavePointer();
   }
 
-  aboutToAppear(): void {
+  private runDiagnostics(): void {
     const ctx = getContext(this) as common.UIAbilityContext;
     const filesDir = AppStorage.get<string>('filesDir') ?? ctx.filesDir;
     const libDir = AppStorage.get<string>('libDir') ?? '';
@@ -217,25 +289,19 @@ struct Index {
     }
 
     try {
-      const ret = native.startCompositor(filesDir, 'wayland-0', 'harmonydeck-wayland');
-      hilog.info(DOMAIN, 'HarmonyDeck', 'startCompositor returned %{public}d', ret);
+      this.output = native.runProbes(filesDir, libDir, 3);
     } catch (e) {
-      hilog.error(DOMAIN, 'HarmonyDeck', 'startCompositor failed: %{public}s', JSON.stringify(e));
+      hilog.error(DOMAIN, 'HarmonyDeck', 'runProbes failed: %{public}s', JSON.stringify(e));
     }
+  }
 
-    setTimeout(() => {
-      try {
-        this.output = native.runProbes(filesDir, libDir, 2);
-      } catch (e) {
-        hilog.error(DOMAIN, 'HarmonyDeck', 'runProbes failed: %{public}s', JSON.stringify(e));
-      }
-    }, 300);
-
+  aboutToAppear(): void {
     this.statsTimer = setInterval(() => {
       try {
-        // @State writes re-render the whole page; with the HUD closed only geometry matters.
+        // @State writes re-render the whole page; with the HUD closed only geometry changes matter.
         const next = native.getCompositorStats();
-        if (this.showHud || next.lastWidth !== this.stats.lastWidth || next.lastHeight !== this.stats.lastHeight) {
+        if (this.showHud || next.lastWidth !== this.stats.lastWidth || next.lastHeight !== this.stats.lastHeight ||
+          next.viewportWidth !== this.stats.viewportWidth || next.viewportHeight !== this.stats.viewportHeight) {
           this.stats = next;
         }
       } catch (e) {
@@ -253,16 +319,15 @@ struct Index {
   }
 
   aboutToDisappear(): void {
-    this.releasePressedKeys();
+    this.releaseInput();
     if (this.statsTimer >= 0) {
       clearInterval(this.statsTimer);
       this.statsTimer = -1;
     }
-    try {
-      native.stopCompositor();
-    } catch (e) {
-      // ignore
-    }
+  }
+
+  onPageHide(): void {
+    this.releaseInput();
   }
 
   build() {
@@ -273,17 +338,53 @@ struct Index {
         controller: this.controller,
       })
         .width('100%')
-        .aspectRatio(this.getAspect())
-        .constraintSize({ maxWidth: '100%', maxHeight: '100%' })
+        .height('100%')
         .onAreaChange((_oldArea: Area, newArea: Area) => {
           const w = Number(newArea.width);
           const h = Number(newArea.height);
-          if (w > 0) this.xcWidth = w;
-          if (h > 0) this.xcHeight = h;
+          if (w > 0 && h > 0) {
+            this.xcAreaVpW = w;
+            this.xcAreaVpH = h;
+            hilog.info(DOMAIN, 'HarmonyDeck', '[XC] onAreaChange vp=%{public}.1fx%{public}.1f surfPx=%{public}dx%{public}d',
+              w, h, this.surfacePxW, this.surfacePxH);
+            if (this.surfacePxW <= 0 || this.surfacePxH <= 0) {
+              const pxW = Math.round(vp2px(w));
+              const pxH = Math.round(vp2px(h));
+              if (pxW > 0 && pxH > 0) {
+                this.surfacePxW = pxW;
+                this.surfacePxH = pxH;
+                native.setViewportSize(pxW, pxH);
+              }
+            }
+          }
         })
         .onMouse((event: MouseEvent) => {
+          if (this.inputDebug) {
+            const axV = event.axisVertical ?? 0;
+            const axH = event.axisHorizontal ?? 0;
+            const nonStdAction = event.action !== MouseAction.Press &&
+              event.action !== MouseAction.Release &&
+              event.action !== MouseAction.Move &&
+              event.action !== MouseAction.Hover;
+            const nonStdButton = event.button !== MouseButton.None &&
+              event.button !== MouseButton.Left &&
+              event.button !== MouseButton.Right &&
+              event.button !== MouseButton.Middle;
+            if (nonStdAction || nonStdButton || axV !== 0 || axH !== 0) {
+              hilog.info(
+                DOMAIN,
+                'HarmonyDeck',
+                '%{public}s',
+                `[AXIS_DBG] onMouse action=${Number(event.action)} button=${Number(event.button)} ` +
+                  `axV=${Number(axV).toFixed(3)} axH=${Number(axH).toFixed(3)} ` +
+                  `source=${Number(event.source)} tool=${Number(event.sourceTool)} ` +
+                  `xy=(${Number(event.x).toFixed(1)},${Number(event.y).toFixed(1)}) ts=${event.timestamp}`
+              );
+            }
+          }
+          if (this.touchId !== -1) return;
           const isMove = event.action === MouseAction.Move;
-          this.sendNormPointerMove(event.x, event.y, !isMove);
+          this.sendPointerMove(event.x, event.y, isMove ? PointerMoveMode.Throttled : PointerMoveMode.Immediate);
           let btn = BTN_LEFT;
           if (event.button === MouseButton.Right) {
             btn = BTN_RIGHT;
@@ -291,9 +392,7 @@ struct Index {
             btn = BTN_MIDDLE;
           }
           if (event.action === MouseAction.Press) {
-            if (event.button === MouseButton.Left) {
-              this.mouseLeftActive = true;
-            }
+            this.pressedButtons.add(btn);
             try {
               focusControl.requestFocus('hd_root');
             } catch (_e) {
@@ -301,30 +400,65 @@ struct Index {
             }
             native.sendInputEvent(HD_IN_POINTER_BUTTON, btn, 1);
           } else if (event.action === MouseAction.Release) {
-            this.mouseLeftActive = false;
+            this.pressedButtons.delete(btn);
             native.sendInputEvent(HD_IN_POINTER_BUTTON, btn, 0);
           }
         })
+        .onHover((hover: boolean) => {
+          if (!hover && this.pressedButtons.size === 0 && this.touchId === -1) {
+            this.leavePointer();
+          }
+        })
         .onTouch((event: TouchEvent) => {
-          if (this.mouseLeftActive || event.source === SourceType.Mouse) return;
-          if (event.touches.length === 0) return;
-          const t = event.touches[0];
-          this.sendNormPointerMove(t.x, t.y, event.type !== TouchType.Move);
-          if (event.type === TouchType.Down) {
+          if (event.source === SourceType.Mouse || this.pressedButtons.size > 0) return;
+          if (event.type === TouchType.Cancel) {
+            if (this.touchId !== -1) native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 0);
+            this.touchId = -1;
+            return;
+          }
+          if (event.type === TouchType.Down && this.touchId === -1 && event.changedTouches.length > 0) {
+            const touch = event.changedTouches[0];
+            this.touchId = touch.id;
+            this.sendPointerMove(touch.x, touch.y, PointerMoveMode.Immediate);
             try {
               focusControl.requestFocus('hd_root');
             } catch (_e) {
               // ignore
             }
             native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 1);
-          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            return;
+          }
+          const touch = event.changedTouches.find((point: TouchObject) => point.id === this.touchId);
+          if (!touch) return;
+          this.sendPointerMove(touch.x, touch.y,
+            event.type === TouchType.Move ? PointerMoveMode.Throttled : PointerMoveMode.Immediate);
+          if (event.type === TouchType.Up) {
             native.sendInputEvent(HD_IN_POINTER_BUTTON, BTN_LEFT, 0);
+            this.touchId = -1;
           }
         })
         .onAxisEvent((event?: AxisEvent) => {
-          if (!event) return;
+          if (!event) {
+            if (this.inputDebug) {
+              hilog.info(DOMAIN, 'HarmonyDeck', '[AXIS_DBG] onAxisEvent event=undefined');
+            }
+            return;
+          }
           const vert = event.getVerticalAxisValue();
           const horiz = event.getHorizontalAxisValue();
+          if (this.inputDebug) {
+            hilog.info(
+              DOMAIN,
+              'HarmonyDeck',
+              '%{public}s',
+              `[AXIS_DBG] onAxisEvent action=${Number(event.action)} ` +
+                `vert=${Number(vert).toFixed(3)} horiz=${Number(horiz).toFixed(3)} ` +
+                `step=${event.scrollStep ?? -1} source=${Number(event.source)} tool=${Number(event.sourceTool)} ` +
+                `xy=(${Number(event.x).toFixed(1)},${Number(event.y).toFixed(1)}) ts=${event.timestamp}`
+            );
+          }
+          if (vert === 0 && horiz === 0) return;
+          this.sendPointerMove(event.x, event.y, PointerMoveMode.IfChanged);
           if (vert !== 0) {
             native.sendInputEvent(HD_IN_POINTER_AXIS, 0, Math.round(vert * 100));
           }
@@ -340,7 +474,7 @@ struct Index {
         if (this.showHud) {
           Column({ space: 8 }) {
             Row({ space: 12 }) {
-              Text('HarmonyDeck M4')
+              Text('HarmonyDeck')
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')
@@ -358,12 +492,22 @@ struct Index {
                 .fontColor('#FFD700')
 
               if (this.stats.lastWidth > 0) {
-                Text(`Res: ${this.stats.lastWidth}x${this.stats.lastHeight}`)
+                Text(`Surf: ${this.stats.lastWidth}x${this.stats.lastHeight} Win: ${this.stats.viewportWidth}x${this.stats.viewportHeight}`)
                   .fontSize(12)
                   .fontColor('#E0E0E0')
               }
 
               Blank()
+
+              Button(`InputDbg: ${this.inputDebug ? 'ON' : 'OFF'}`)
+                .fontSize(11)
+                .height(26)
+                .backgroundColor(this.inputDebug ? '#226644' : '#334466')
+                .focusable(false)
+                .onClick(() => {
+                  this.inputDebug = !this.inputDebug;
+                  native.setInputDebug(this.inputDebug);
+                })
 
               Button('Hide HUD')
                 .fontSize(11)
@@ -405,6 +549,7 @@ struct Index {
             .focusable(false)
             .onClick(() => {
               this.showHud = true;
+              this.runDiagnostics();
             })
         }
       }
@@ -422,7 +567,7 @@ struct Index {
       this.handleKeyEvent(event);
     })
     .onBlur(() => {
-      this.releasePressedKeys();
+      this.releaseInput();
     })
   }
 }
