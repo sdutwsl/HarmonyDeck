@@ -1,0 +1,1973 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d388da0..8d3f7be 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -90,7 +90,7 @@ if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+   message(FATAL_ERROR "Unsupported pointer size ${CMAKE_SIZEOF_VOID_P}."
+     " FEX only supports 64-bit (8-byte pointer) systems."
+     " If you believe this is in error, file an issue.")
+-elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
++elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "OHOS"))
+   message(FATAL_ERROR "Unsupported system type ${CMAKE_SYSTEM_NAME}."
+     " FEX only supports Linux and Windows."
+     " If you believe this is in error, file an issue.")
+@@ -282,7 +282,7 @@ check_cxx_source_compiles(
+   return program_invocation_name == nullptr;
+   }"
+   HAS_PROGRAM_INVOCATION_NAME)
+-add_compile_definitions( "HAS_PROGRAM_INVOCATION_NAME=${HAS_PROGRAM_INVOCATION_NAME}")
++add_compile_definitions( "HAS_PROGRAM_INVOCATION_NAME=$<BOOL:${HAS_PROGRAM_INVOCATION_NAME}>")
+ 
+ if (ENABLE_VIXL_SIMULATOR)
+   # We can run the simulator on both x86-64 or AArch64 hosts
+diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
+index 5196223..b6cad58 100644
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -10,7 +10,9 @@
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/memory_resource.h>
+-#include <FEXHeaderUtils/Syscalls.h>
++#ifndef _WIN32
++#include <FEXHeaderUtils/Memory.h>
++#endif
+ 
+ #include <algorithm>
+ #include <array>
+@@ -115,18 +117,25 @@ FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
+     57, 52, 48, 47, 42, 39, 36,
+   };
+ 
+-  for (auto Bits : TLBSizes) {
++#ifdef __OHOS__
++  // HarmonyOS can honor ordinary mmap hints even without MAP_FIXED_NOREPLACE.
++  constexpr int AddressFlags = 0;
++#else
++  constexpr int AddressFlags = MAP_FIXED_NOREPLACE;
++#endif
+ 
++  for (auto Bits : TLBSizes) {
+     // We can't actually determine VA size on ARM safely.
+     // Instead, try allocating the page at the top of the range.
+     // If this succeeds OR the page is reported as already existing,
+     // we know we're in valid VA space. Otherwise, we must go lower.
+     void* Addr = reinterpret_cast<void*>((1ULL << Bits) - FEXCore::Utils::FEX_PAGE_SIZE);
+-    void* Ptr = ::mmap(Addr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (Ptr != (void*)~0ULL) {
++    void* Ptr = ::mmap(Addr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_NONE, AddressFlags | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    const bool ValidAddress = Ptr == Addr || (Ptr == MAP_FAILED && errno == EEXIST);
++    if (Ptr != MAP_FAILED) {
+       ::munmap(Ptr, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+-    if (Ptr != (void*)~0ULL || errno == EEXIST) {
++    if (ValidAddress) {
+       HostVABits = Bits;
+       return Bits;
+     }
+@@ -332,7 +341,8 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
+   // Block remaining memory gaps
+   bool SupportsDontDump = true;
+   for (auto RegionIt = Regions.begin(); RegionIt != Regions.end(); ++RegionIt) {
+-    auto Alloc = ::mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
++    auto Alloc =
++      FHU::Memory::Mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+ 
+     if (SupportsDontDump) {
+       // Mark these regions as don't dump so that coredump doesn't try dumping large unmapped regions.
+diff --git a/FEXCore/Source/Utils/FileUtils.cpp b/FEXCore/Source/Utils/FileUtils.cpp
+index d3e62ca..63d42fd 100644
+--- a/FEXCore/Source/Utils/FileUtils.cpp
++++ b/FEXCore/Source/Utils/FileUtils.cpp
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: MIT
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/functional.h>
+ #include <FEXCore/fextl/string.h>
+@@ -58,7 +60,7 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
+   }
+ 
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = syscall(SYS_getdents64, dir_fd, dirent_buffer, dirent_size);
+ 
+     if (read == -1) {
+       if (errno == EINVAL) {
+@@ -151,7 +153,7 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
+   }
+ 
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = syscall(SYS_getdents64, dir_fd, dirent_buffer, dirent_size);
+ 
+     if (read == -1) {
+       if (errno == EINVAL) {
+diff --git a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+index 9616a6e..5982851 100644
+--- a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
++++ b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+@@ -96,10 +96,14 @@ public:
+     return Result == 0;
+   }
+ 
+-  // Asserts that the rwlock isn't exclusively owned by the calling thread.
++  // Asserts that the calling thread owns the write lock.
+   void check_lock_owned_by_self_as_write() {
++#ifndef __OHOS__
+     const auto Result = pthread_rwlock_wrlock(&Mutex);
+     LOGMAN_THROW_A_FMT(Result == EDEADLK, "User of rwlock must have already locked mutex as write!");
++#else
++    // OHOS musl can block on the diagnostic relock instead of returning EDEADLK.
++#endif
+   }
+ 
+   // Initialize the internal pthread object to its default initializer state.
+diff --git a/FEXCore/include/FEXCore/fextl/functional.h b/FEXCore/include/FEXCore/fextl/functional.h
+index 8e8ed65..07cdd31 100644
+--- a/FEXCore/include/FEXCore/fextl/functional.h
++++ b/FEXCore/include/FEXCore/fextl/functional.h
+@@ -52,9 +52,11 @@ public:
+ 
+       // Third, assign the result to std::function, ensuring it's indeed
+       // allocation-free by checking for nothrow-constructibility
++#if !defined(_LIBCPP_VERSION)
+       static_assert(noexcept(internal = std::move(wrapped_lambda)), "This implementation of std::function "
+                                                                     "does not support implementing "
+                                                                     "fextl::move_only_function");
++#endif
+       internal = std::move(wrapped_lambda);
+ 
+       // Finally, if a destructor must be called, generate a pointer to its destructor
+diff --git a/FEXHeaderUtils/FEXHeaderUtils/Memory.h b/FEXHeaderUtils/FEXHeaderUtils/Memory.h
+new file mode 100644
+index 0000000..0dff6d1
+--- /dev/null
++++ b/FEXHeaderUtils/FEXHeaderUtils/Memory.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <FEXHeaderUtils/Syscalls.h>
++
++#include <cerrno>
++#include <sys/mman.h>
++
++namespace FHU::Memory {
++inline void* Mmap(void* Address, size_t Length, int Prot, int Flags, int FD, off_t Offset) {
++  void* Result = ::mmap(Address, Length, Prot, Flags, FD, Offset);
++#ifdef __OHOS__
++  if ((Flags & MAP_FIXED_NOREPLACE) && Result == MAP_FAILED && errno == ENOSYS) {
++    // An address hint can reserve the exact range without replacing any mapping.
++    Result = ::mmap(Address, Length, Prot, Flags & ~(MAP_FIXED | MAP_FIXED_NOREPLACE), FD, Offset);
++    if (Result != MAP_FAILED && Result != Address) {
++      ::munmap(Result, Length);
++      errno = EEXIST;
++      return MAP_FAILED;
++    }
++  }
++#endif
++  return Result;
++}
++} // namespace FHU::Memory
+diff --git a/Source/Common/Linux/SBRKAllocations.cpp b/Source/Common/Linux/SBRKAllocations.cpp
+index ae366ee..3e5fb2f 100644
+--- a/Source/Common/Linux/SBRKAllocations.cpp
++++ b/Source/Common/Linux/SBRKAllocations.cpp
+@@ -17,6 +17,12 @@ namespace FEX::SBRKAllocations {
+ // glibc notices the sbrk failure and falls back to regular mmap based allocations when this occurs. Ensuring that memory can still be allocated.
+ void* DisableSBRKAllocations() {
+   void* INVALID_PTR = reinterpret_cast<void*>(~0ULL);
++#if defined(__OHOS__)
++  // HarmonyOS musl malloc is mmap-based (no sbrk heap), and the kernel lacks
++  // MAP_FIXED_NOREPLACE, so the glibc sbrk-fencing trick is both unneeded and impossible.
++  return INVALID_PTR;
++#endif
++
+   // Get the starting sbrk pointer.
+   void* StartingSBRK = sbrk(0);
+   if (StartingSBRK == INVALID_PTR) {
+diff --git a/Source/Tools/FEXInterpreter/CMakeLists.txt b/Source/Tools/FEXInterpreter/CMakeLists.txt
+index 9e15947..a40f3f0 100644
+--- a/Source/Tools/FEXInterpreter/CMakeLists.txt
++++ b/Source/Tools/FEXInterpreter/CMakeLists.txt
+@@ -27,6 +27,22 @@ target_compile_options(FEX PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
+ 
+ LinkerGC(FEX)
+ 
++if (CMAKE_SYSTEM_NAME STREQUAL "OHOS")
++  add_library(hd_fex SHARED
++    FEXInterpreter.cpp
++    AOT/AOTGenerator.cpp)
++  target_compile_definitions(hd_fex PRIVATE ${DEFINES} -DHD_FEX_SHARED_LIB=1)
++  set_target_properties(hd_fex PROPERTIES
++    OUTPUT_NAME "hd_fex"
++    C_VISIBILITY_PRESET hidden
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN TRUE)
++  target_include_directories(hd_fex PRIVATE ${CMAKE_BINARY_DIR}/generated)
++  target_link_libraries(hd_fex PRIVATE ${LIBS})
++  target_compile_options(hd_fex PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
++  LinkerGC(hd_fex)
++endif()
++
+ install(TARGETS FEX RUNTIME
+     DESTINATION bin
+     COMPONENT Runtime)
+diff --git a/Source/Tools/FEXInterpreter/ELFCodeLoader.h b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+index 5850c83..a0cde27 100644
+--- a/Source/Tools/FEXInterpreter/ELFCodeLoader.h
++++ b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+@@ -627,14 +627,31 @@ public:
+     // All done
+ 
+     // Setup AuxVars
++#ifdef __OHOS__
++    // On OHOS appspawn NCP children, getauxval(AT_UID..AT_SECURE) reflects
++    // appspawn's pre-setuid credentials (uid=0, AT_SECURE=1), which breaks
++    // guest glibc LD_PRELOAD, LD_LIBRARY_PATH, and secure_getenv().
++    const uid_t RealUid = ::getuid(), EffUid = ::geteuid();
++    const gid_t RealGid = ::getgid(), EffGid = ::getegid();
++    const uint64_t IsSecure = (RealUid != EffUid || RealGid != EffGid) ? 1 : 0;
++    AuxVariables.emplace_back(auxv_t {11, RealUid});                      // AT_UID
++    AuxVariables.emplace_back(auxv_t {12, EffUid});                       // AT_EUID
++    AuxVariables.emplace_back(auxv_t {13, RealGid});                      // AT_GID
++    AuxVariables.emplace_back(auxv_t {14, EffGid});                       // AT_EGID
++#else
+     AuxVariables.emplace_back(auxv_t {11, getauxval(AT_UID)});            // AT_UID
+     AuxVariables.emplace_back(auxv_t {12, getauxval(AT_EUID)});           // AT_EUID
+     AuxVariables.emplace_back(auxv_t {13, getauxval(AT_GID)});            // AT_GID
+     AuxVariables.emplace_back(auxv_t {14, getauxval(AT_EGID)});           // AT_EGID
++#endif
+     AuxVariables.emplace_back(auxv_t {17, getauxval(AT_CLKTCK)});         // AT_CLKTIK
+     AuxVariables.emplace_back(auxv_t {6, FEXCore::Utils::FEX_PAGE_SIZE}); // AT_PAGESIZE
+     AuxRandom = &AuxVariables.emplace_back(auxv_t {25, ~0ULL});           // AT_RANDOM
++#ifdef __OHOS__
++    AuxVariables.emplace_back(auxv_t {23, IsSecure});                     // AT_SECURE
++#else
+     AuxVariables.emplace_back(auxv_t {23, getauxval(AT_SECURE)});         // AT_SECURE
++#endif
+     AuxVariables.emplace_back(auxv_t {8, 0});                             // AT_FLAGS
+     AuxVariables.emplace_back(auxv_t {5, MainElf.phdrs.size()});          // AT_PHNUM
+     AuxVariables.emplace_back(auxv_t {16, HWCap});                        // AT_HWCAP
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index bed03b9..2802840 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -382,7 +382,12 @@ static int StealFEXFDFromEnv(const char* Env) {
+   return FEXFD;
+ }
+ 
++#ifdef HD_FEX_SHARED_LIB
++extern "C" __attribute__((visibility("default")))
++int hd_fex_main(int argc, char** argv, char** const envp) {
++#else
+ int main(int argc, char** argv, char** const envp) {
++#endif
+   auto SBRKPointer = FEX::SBRKAllocations::DisableSBRKAllocations();
+   FEXCore::Allocator::GLIBCScopedFault GLIBFaultScope;
+ 
+diff --git a/Source/Tools/FEXServer/CMakeLists.txt b/Source/Tools/FEXServer/CMakeLists.txt
+index bcb9ad0..20dc568 100644
+--- a/Source/Tools/FEXServer/CMakeLists.txt
++++ b/Source/Tools/FEXServer/CMakeLists.txt
+@@ -12,6 +12,25 @@ target_link_libraries(FEXServer PRIVATE FEXCore Common CommonTools JemallocDummy
+ 
+ LinkerGC(FEXServer)
+ 
++if (CMAKE_SYSTEM_NAME STREQUAL "OHOS")
++  add_library(hd_fex_server SHARED
++    Main.cpp
++    ArgumentLoader.cpp
++    Logger.cpp
++    PipeScanner.cpp
++    ProcessPipe.cpp
++    SquashFS.cpp)
++  target_compile_definitions(hd_fex_server PRIVATE -DHD_FEX_SHARED_LIB=1)
++  set_target_properties(hd_fex_server PROPERTIES
++    OUTPUT_NAME "hd_fex_server"
++    C_VISIBILITY_PRESET hidden
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN TRUE)
++  target_include_directories(hd_fex_server PRIVATE ${CMAKE_BINARY_DIR}/generated)
++  target_link_libraries(hd_fex_server PRIVATE FEXCore Common CommonTools JemallocDummy Threads::Threads)
++  LinkerGC(hd_fex_server)
++endif()
++
+ install(TARGETS FEXServer RUNTIME
+   DESTINATION bin
+   COMPONENT Runtime)
+diff --git a/Source/Tools/FEXServer/Main.cpp b/Source/Tools/FEXServer/Main.cpp
+index 86345a6..215ceda 100644
+--- a/Source/Tools/FEXServer/Main.cpp
++++ b/Source/Tools/FEXServer/Main.cpp
+@@ -121,7 +121,12 @@ static void DeparentSelf() {
+ }
+ } // namespace
+ 
++#ifdef HD_FEX_SHARED_LIB
++extern "C" __attribute__((visibility("default")))
++int hd_fex_server_main(int argc, char** argv, char** const envp) {
++#else
+ int main(int argc, char** argv, char** const envp) {
++#endif
+   auto Options = FEXServer::Config::Load(argc, argv);
+ 
+   SetupSignals();
+@@ -184,9 +189,14 @@ int main(int argc, char** argv, char** const envp) {
+   // Steam doesn't get to connect to global sockets.
+ #ifndef FEX_STEAM_SUPPORT
+   if (!ProcessPipe::InitializeServerSocket(true)) {
++#ifdef __OHOS__
++    // OHOS HAP sandbox may restrict abstract AF_UNIX sockets; path socket below is sufficient.
++    LogMan::Msg::DFmt("[FEXServer] Abstract socket unavailable on OHOS, using path socket");
++#else
+     // Couldn't create server socket for some reason
+     PipeScanner::ClosePipes();
+     return -1;
++#endif
+   }
+ #endif
+ 
+diff --git a/Source/Tools/FEXServer/ProcessPipe.cpp b/Source/Tools/FEXServer/ProcessPipe.cpp
+index 4d909be..da54a54 100644
+--- a/Source/Tools/FEXServer/ProcessPipe.cpp
++++ b/Source/Tools/FEXServer/ProcessPipe.cpp
+@@ -67,7 +67,15 @@ static std::string NewCodeMapDirectory;
+ static std::string ReadyCodeMapDirectory;
+ 
+ // Path to FEXOfflineCompiler executable (inferred from FEXServer install location)
+-const std::string OfflineCompilerPath = (std::filesystem::read_symlink("/proc/self/exe").parent_path() / "FEXOfflineCompiler").string();
++static std::string ResolveOfflineCompilerPath() {
++  std::error_code ec;
++  auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
++  if (ec || self.empty()) {
++    return "FEXOfflineCompiler";
++  }
++  return (self.parent_path() / "FEXOfflineCompiler").string();
++}
++const std::string OfflineCompilerPath = ResolveOfflineCompilerPath();
+ 
+ void SetWatchFD(int FD) {
+   WatchFD = FD;
+diff --git a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+index 02bb6bf..32a56fe 100644
+--- a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
++++ b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+@@ -181,17 +181,29 @@ static inline __uint128_t* GetArmFPRs(void* ucontext) {
+ 
+ static inline uint64_t GetArmESR(void* ucontext) {
+   auto MContext = GetMContext(ucontext);
++  // OHOS musl declares mcontext_t::__reserved as `long double[256]` (16-byte
++  // elements) rather than glibc's `uint8_t[4096]`, so always walk by byte offset.
++  auto Reserved = reinterpret_cast<const uint8_t*>(&MContext->__reserved[0]);
++  const size_t ReservedSize = sizeof(MContext->__reserved);
+ 
+   size_t i = 0;
+-  auto HostState = reinterpret_cast<HostCTXHeader*>(&MContext->__reserved[i]);
+-  do {
++  while (i + sizeof(HostCTXHeader) <= ReservedSize) {
++    auto HostState = reinterpret_cast<const HostCTXHeader*>(Reserved + i);
++    if (HostState->Size == 0) {
++      break;
++    }
+     if (HostState->Magic == ESR1_MAGIC) {
+-      auto ESR = reinterpret_cast<HostESRState*>(HostState);
+-      return ESR->ESR;
++      if (i + sizeof(HostESRState) <= ReservedSize) {
++        auto ESR = reinterpret_cast<const HostESRState*>(HostState);
++        return ESR->ESR;
++      }
++      break;
++    }
++    if (HostState->Size < sizeof(HostCTXHeader)) {
++      break;
+     }
+     i += HostState->Size;
+-    HostState = reinterpret_cast<HostCTXHeader*>(&MContext->__reserved[i]);
+-  } while (HostState->Size != 0);
++  }
+ 
+   return 0;
+ }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+index 7172460..6a31da9 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -27,9 +27,13 @@ $end_info$
+ #include <FEXHeaderUtils/Syscalls.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <errno.h>
+ #include <cstring>
+ #include <linux/openat2.h>
++#ifdef __OHOS__
++#include <linux/stat.h>
++#endif
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <optional>
+@@ -632,6 +636,272 @@ static bool ShouldSkipOpenInEmu(int flags) {
+   return false;
+ }
+ 
++#ifdef __OHOS__
++// OHOS supports openat. Resolve guest paths one component at a time to keep
++// absolute symlinks and parent traversal relative to the guest root directory.
++static int OpenInRootFS(int RootFD, const char* Path, int Flags, mode_t Mode) {
++  if (RootFD == AT_FDCWD) {
++    return ::openat(RootFD, Path, Flags, Mode);
++  }
++
++  fextl::vector<int> Directories {RootFD};
++  auto PopDirectory = [&]() {
++    ::close(Directories.back());
++    Directories.pop_back();
++  };
++
++  auto Open = [&]() -> int {
++    fextl::string Remaining {Path};
++    unsigned Symlinks = 0;
++    while (true) {
++      if (Remaining.size() >= PATH_MAX) {
++        errno = ENAMETOOLONG;
++        return -1;
++      }
++
++      auto Start = Remaining.find_first_not_of('/');
++      if (Start == fextl::string::npos) {
++        return ::openat(Directories.back(), ".", Flags, Mode);
++      }
++      auto End = Remaining.find('/', Start);
++      const bool Last = End == fextl::string::npos;
++      auto Component = Remaining.substr(Start, Last ? End : End - Start);
++      Remaining = Last ? fextl::string {} : Remaining.substr(End);
++
++      if (Component == "..") {
++        if (Directories.size() > 1) {
++          PopDirectory();
++        }
++        Component = ".";
++      }
++      if (Component == "." && !Last) {
++        continue;
++      }
++
++      const int Parent = Directories.back();
++      const int StepFlags = Last ? Flags : O_PATH | O_DIRECTORY | O_CLOEXEC;
++      int FD = ::openat(Parent, Component.c_str(), StepFlags | O_NOFOLLOW, Mode);
++      int OpenError = errno;
++      if (FD >= 0) {
++        if (!Last) {
++          Directories.push_back(FD);
++          continue;
++        }
++        if (!(Flags & O_PATH) || (Flags & O_NOFOLLOW)) {
++          return FD;
++        }
++        struct stat Stat {};
++        if (::fstat(FD, &Stat) == -1) {
++          const int StatError = errno;
++          ::close(FD);
++          errno = StatError;
++          return -1;
++        }
++        if (!S_ISLNK(Stat.st_mode)) {
++          return FD;
++        }
++        ::close(FD);
++        OpenError = ELOOP;
++      } else if ((Last && (Flags & O_NOFOLLOW)) || (OpenError != ELOOP && (Last || OpenError != ENOTDIR))) {
++        return -1;
++      }
++
++      std::array<char, PATH_MAX> Target;
++      const ssize_t Size = ::readlinkat(Parent, Component.c_str(), Target.data(), Target.size());
++      if (Size < 0) {
++        errno = OpenError;
++        return -1;
++      }
++      if (++Symlinks > 40) {
++        errno = ELOOP;
++        return -1;
++      }
++      if (static_cast<size_t>(Size) == Target.size()) {
++        errno = ENAMETOOLONG;
++        return -1;
++      }
++      if (Size && Target.front() == '/') {
++        while (Directories.size() > 1) {
++          PopDirectory();
++        }
++      }
++      Remaining.insert(0, Target.data(), Size);
++    }
++  };
++
++  const int FD = Open();
++  const int OpenError = errno;
++  while (Directories.size() > 1) {
++    PopDirectory();
++  }
++  errno = OpenError;
++  return FD;
++}
++
++// OHOS HAP SELinux blocks symlink(2) inside app sandbox storage.
++// Represent virtual symlinks (e.g. Wine dosdevices/c: and z:) as small regular
++// files starting with "HD_SLNK\0" followed by the target path.
++static constexpr char kHdVirtLinkMagic[8] = {'H', 'D', '_', 'S', 'L', 'N', 'K', '\0'};
++
++static bool IsVirtLinkSize(uint64_t size) {
++  return size > sizeof(kHdVirtLinkMagic) && size < sizeof(kHdVirtLinkMagic) + PATH_MAX;
++}
++
++static ssize_t ReadVirtLinkAt(int dirfd, const char* path, char* out, size_t cap) {
++  if (!path || !*path) {
++    return -1;
++  }
++  struct stat st {};
++  if (::fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
++      !S_ISREG(st.st_mode) || !IsVirtLinkSize(static_cast<uint64_t>(st.st_size))) {
++    return -1;
++  }
++
++  // Cache virtual symlink reads by (dev, ino, size, mtime) so repeated Wine
++  // dosdevices/z: and dosdevices/c: lookups avoid openat/read/close and do not
++  // trigger OHOS virus_protection_service real-time open scans.
++  struct VirtLinkCacheEntry {
++    dev_t dev {};
++    ino_t ino {};
++    off_t size {};
++    time_t mtime_sec {};
++    long mtime_nsec {};
++    bool valid {false};
++    bool is_link {false};
++    size_t target_len {0};
++    char target[PATH_MAX];
++  };
++  static constexpr size_t kCacheSlots = 64;
++  static std::mutex s_cache_mtx;
++  static VirtLinkCacheEntry s_cache[kCacheSlots];
++  const size_t slot = (static_cast<size_t>(st.st_ino) ^ (static_cast<size_t>(st.st_dev) * 2654435761ULL)) & (kCacheSlots - 1);
++
++  {
++    std::lock_guard<std::mutex> lk(s_cache_mtx);
++    const auto& e = s_cache[slot];
++    if (e.valid && e.dev == st.st_dev && e.ino == st.st_ino && e.size == st.st_size &&
++        e.mtime_sec == st.st_mtim.tv_sec && e.mtime_nsec == st.st_mtim.tv_nsec) {
++      if (!e.is_link) {
++        return -1;
++      }
++      if (out && cap > 0) {
++        const size_t copy = std::min(e.target_len, cap);
++        memcpy(out, e.target, copy);
++      }
++      return static_cast<ssize_t>(e.target_len);
++    }
++  }
++
++  int fd = ::openat(dirfd, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
++  if (fd < 0) {
++    return -1;
++  }
++  char buf[sizeof(kHdVirtLinkMagic) + PATH_MAX];
++  ssize_t n = ::read(fd, buf, sizeof(buf));
++  ::close(fd);
++  const bool is_link = (n > static_cast<ssize_t>(sizeof(kHdVirtLinkMagic)) &&
++                        memcmp(buf, kHdVirtLinkMagic, sizeof(kHdVirtLinkMagic)) == 0);
++  const size_t tlen = is_link ? (static_cast<size_t>(n) - sizeof(kHdVirtLinkMagic)) : 0;
++
++  {
++    std::lock_guard<std::mutex> lk(s_cache_mtx);
++    auto& e = s_cache[slot];
++    e.dev = st.st_dev;
++    e.ino = st.st_ino;
++    e.size = st.st_size;
++    e.mtime_sec = st.st_mtim.tv_sec;
++    e.mtime_nsec = st.st_mtim.tv_nsec;
++    e.valid = true;
++    e.is_link = is_link;
++    e.target_len = std::min(tlen, sizeof(e.target));
++    if (is_link && e.target_len > 0) {
++      memcpy(e.target, buf + sizeof(kHdVirtLinkMagic), e.target_len);
++    }
++  }
++
++  if (!is_link) {
++    return -1;
++  }
++  if (out && cap > 0) {
++    const size_t copy = std::min(tlen, cap);
++    memcpy(out, buf + sizeof(kHdVirtLinkMagic), copy);
++  }
++  return static_cast<ssize_t>(tlen);
++}
++
++static bool ResolveVirtLinks(int dirfd, const char* pathname, bool follow_last,
++                             int& out_dirfd, fextl::string& out_path) {
++  if (!pathname || !*pathname) {
++    return false;
++  }
++  int cur_dir = (pathname[0] == '/') ? AT_FDCWD : dirfd;
++  fextl::string cur = (pathname[0] == '/') ? "/" : "";
++  fextl::string rem = (pathname[0] == '/') ? (pathname + 1) : pathname;
++  bool changed = false;
++  unsigned hops = 0;
++
++  while (true) {
++    size_t pos = rem.find_first_not_of('/');
++    if (pos == fextl::string::npos) {
++      break;
++    }
++    size_t slash = rem.find('/', pos);
++    const bool is_last = (slash == fextl::string::npos);
++    fextl::string comp = rem.substr(pos, is_last ? fextl::string::npos : (slash - pos));
++    rem = is_last ? fextl::string {} : rem.substr(slash + 1);
++
++    fextl::string cand = cur;
++    if (!cand.empty() && cand.back() != '/') {
++      cand += '/';
++    }
++    cand += comp;
++
++    if (!is_last || follow_last) {
++      char target[PATH_MAX];
++      ssize_t tlen = ReadVirtLinkAt(cur_dir, cand.c_str(), target, sizeof(target) - 1);
++      if (tlen > 0) {
++        if (++hops > 16) {
++          errno = ELOOP;
++          return false;
++        }
++        target[tlen] = '\0';
++        changed = true;
++        fextl::string next_rem;
++        if (target[0] == '/') {
++          cur_dir = AT_FDCWD;
++          cur = "/";
++          next_rem = target + 1;
++        } else {
++          next_rem = target;
++        }
++        if (!rem.empty()) {
++          if (!next_rem.empty() && next_rem.back() != '/') {
++            next_rem += '/';
++          }
++          next_rem += rem;
++        }
++        rem = std::move(next_rem);
++        continue;
++      }
++    }
++    cur = std::move(cand);
++  }
++
++  if (!changed) {
++    return false;
++  }
++  out_dirfd = cur_dir;
++  out_path = cur.empty() ? "." : std::move(cur);
++  return true;
++}
++
++static bool MightHaveVirtLink(const char* pathname) {
++  return pathname && (strstr(pathname, "dosdevices") != nullptr ||
++                      (pathname[0] != '\0' && pathname[1] == ':' &&
++                       (pathname[2] == '\0' || pathname[2] == '/')));
++}
++#endif
++
+ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
+   char Tmp[PATH_MAX + 1];
+ 
+@@ -659,6 +929,9 @@ bool FileManager::ReplaceEmuFd(int fd, int flags, uint32_t mode) {
+ }
+ 
+ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
++#ifdef __OHOS__
++  return Openat(AT_FDCWD, pathname, flags, mode);
++#else
+   auto NewPath = GetSelf(pathname);
+   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+   int fd = -1;
+@@ -692,6 +965,7 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
+   }
+ 
+   return fd;
++#endif
+ }
+ 
+ uint64_t FileManager::Close(int fd) {
+@@ -732,7 +1006,24 @@ uint64_t FileManager::Stat(const char* pathname, void* buf) {
+       return Result;
+     }
+   }
++#ifdef __OHOS__
++  struct stat* st = reinterpret_cast<struct stat*>(buf);
++  int rdir = AT_FDCWD;
++  fextl::string rpath;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(AT_FDCWD, SelfPath, true, rdir, rpath)) {
++    return ::fstatat(rdir, rpath.c_str(), st, 0);
++  }
++  uint64_t Result = ::stat(SelfPath, st);
++  if ((Result == -1 && errno == ENOTDIR) ||
++      (Result == 0 && S_ISREG(st->st_mode) && IsVirtLinkSize(static_cast<uint64_t>(st->st_size)))) {
++    if (ResolveVirtLinks(AT_FDCWD, SelfPath, true, rdir, rpath)) {
++      return ::fstatat(rdir, rpath.c_str(), st, 0);
++    }
++  }
++  return Result;
++#else
+   return ::stat(SelfPath, reinterpret_cast<struct stat*>(buf));
++#endif
+ }
+ 
+ uint64_t FileManager::Lstat(const char* pathname, void* buf) {
+@@ -749,7 +1040,27 @@ uint64_t FileManager::Lstat(const char* pathname, void* buf) {
+     }
+   }
+ 
++#ifdef __OHOS__
++  struct stat* st = reinterpret_cast<struct stat*>(buf);
++  int qdir = AT_FDCWD;
++  const char* qpath = pathname;
++  fextl::string rpath;
++  uint64_t Result = ::lstat(pathname, st);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(AT_FDCWD, pathname, false, qdir, rpath)) {
++    qpath = rpath.c_str();
++    Result = ::fstatat(qdir, qpath, st, AT_SYMLINK_NOFOLLOW);
++  }
++  if (Result == 0 && S_ISREG(st->st_mode) && IsVirtLinkSize(static_cast<uint64_t>(st->st_size))) {
++    ssize_t tlen = ReadVirtLinkAt(qdir, qpath, nullptr, 0);
++    if (tlen > 0) {
++      st->st_mode = (st->st_mode & ~S_IFMT) | S_IFLNK | 0777;
++      st->st_size = tlen;
++    }
++  }
++  return Result;
++#else
+   return ::lstat(pathname, reinterpret_cast<struct stat*>(buf));
++#endif
+ }
+ 
+ uint64_t FileManager::Access(const char* pathname, [[maybe_unused]] int mode) {
+@@ -765,7 +1076,20 @@ uint64_t FileManager::Access(const char* pathname, [[maybe_unused]] int mode) {
+       return Result;
+     }
+   }
++#ifdef __OHOS__
++  int rdir = AT_FDCWD;
++  fextl::string rpath;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(AT_FDCWD, SelfPath, true, rdir, rpath)) {
++    return ::faccessat(rdir, rpath.c_str(), mode, 0);
++  }
++  uint64_t Result = ::access(SelfPath, mode);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(AT_FDCWD, SelfPath, true, rdir, rpath)) {
++    return ::faccessat(rdir, rpath.c_str(), mode, 0);
++  }
++  return Result;
++#else
+   return ::access(SelfPath, mode);
++#endif
+ }
+ 
+ uint64_t FileManager::FAccessat(int dirfd, const char* pathname, int mode) {
+@@ -781,7 +1105,20 @@ uint64_t FileManager::FAccessat(int dirfd, const char* pathname, int mode) {
+     }
+   }
+ 
++#ifdef __OHOS__
++  int rdir = dirfd;
++  fextl::string rpath;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfd, SelfPath, true, rdir, rpath)) {
++    return ::syscall(SYS_faccessat, rdir, rpath.c_str(), mode);
++  }
++  uint64_t Result = ::syscall(SYS_faccessat, dirfd, SelfPath, mode);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfd, SelfPath, true, rdir, rpath)) {
++    return ::syscall(SYS_faccessat, rdir, rpath.c_str(), mode);
++  }
++  return Result;
++#else
+   return ::syscall(SYS_faccessat, dirfd, SelfPath, mode);
++#endif
+ }
+ 
+ uint64_t FileManager::FAccessat2(int dirfd, const char* pathname, int mode, int flags) {
+@@ -797,7 +1134,21 @@ uint64_t FileManager::FAccessat2(int dirfd, const char* pathname, int mode, int
+     }
+   }
+ 
++#ifdef __OHOS__
++  int rdir = dirfd;
++  fextl::string rpath;
++  const bool follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfd, SelfPath, follow, rdir, rpath)) {
++    return ::syscall(SYSCALL_DEF(faccessat2), rdir, rpath.c_str(), mode, flags);
++  }
++  uint64_t Result = ::syscall(SYSCALL_DEF(faccessat2), dirfd, SelfPath, mode, flags);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfd, SelfPath, follow, rdir, rpath)) {
++    return ::syscall(SYSCALL_DEF(faccessat2), rdir, rpath.c_str(), mode, flags);
++  }
++  return Result;
++#else
+   return ::syscall(SYSCALL_DEF(faccessat2), dirfd, SelfPath, mode, flags);
++#endif
+ }
+ 
+ uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
+@@ -819,6 +1170,13 @@ uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
+     Result = ::readlinkat(Path.FD, Path.Path, buf, bufsiz);
+ 
+     if (Result == -1 && errno == EINVAL) {
++#ifdef __OHOS__
++      ssize_t vlen = ReadVirtLinkAt(Path.FD, Path.Path, buf, bufsiz);
++      if (vlen > 0) {
++        return std::min<size_t>(static_cast<size_t>(vlen), bufsiz);
++      }
++      errno = EINVAL;
++#endif
+       // This means that the file wasn't a symlink
+       // This is expected behaviour
+       return -1;
+@@ -826,6 +1184,24 @@ uint64_t FileManager::Readlink(const char* pathname, char* buf, size_t bufsiz) {
+   }
+   if (Result == -1) {
+     Result = ::readlink(pathname, buf, bufsiz);
++#ifdef __OHOS__
++    if (Result == -1 && (errno == EINVAL || errno == ENOTDIR)) {
++      int qdir = AT_FDCWD;
++      const char* qpath = pathname;
++      fextl::string rpath;
++      if (errno == ENOTDIR && ResolveVirtLinks(AT_FDCWD, pathname, false, qdir, rpath)) {
++        qpath = rpath.c_str();
++        Result = ::readlinkat(qdir, qpath, buf, bufsiz);
++      }
++      if (Result == -1 && errno == EINVAL) {
++        ssize_t vlen = ReadVirtLinkAt(qdir, qpath, buf, bufsiz);
++        if (vlen > 0) {
++          return std::min<size_t>(static_cast<size_t>(vlen), bufsiz);
++        }
++        errno = EINVAL;
++      }
++    }
++#endif
+   }
+ 
+   // We might have read a /proc/self/fd/* link. If so, strip the RootFS prefix from it.
+@@ -897,6 +1273,13 @@ uint64_t FileManager::Readlinkat(int dirfd, const char* pathname, char* buf, siz
+     Result = ::readlinkat(NewPath.FD, NewPath.Path, buf, bufsiz);
+ 
+     if (Result == -1 && errno == EINVAL) {
++#ifdef __OHOS__
++      ssize_t vlen = ReadVirtLinkAt(NewPath.FD, NewPath.Path, buf, bufsiz);
++      if (vlen > 0) {
++        return std::min<size_t>(static_cast<size_t>(vlen), bufsiz);
++      }
++      errno = EINVAL;
++#endif
+       // This means that the file wasn't a symlink
+       // This is expected behaviour
+       return -1;
+@@ -905,6 +1288,24 @@ uint64_t FileManager::Readlinkat(int dirfd, const char* pathname, char* buf, siz
+ 
+   if (Result == -1) {
+     Result = ::readlinkat(dirfd, pathname, buf, bufsiz);
++#ifdef __OHOS__
++    if (Result == -1 && (errno == EINVAL || errno == ENOTDIR)) {
++      int qdir = dirfd;
++      const char* qpath = pathname;
++      fextl::string rpath;
++      if (errno == ENOTDIR && ResolveVirtLinks(dirfd, pathname, false, qdir, rpath)) {
++        qpath = rpath.c_str();
++        Result = ::readlinkat(qdir, qpath, buf, bufsiz);
++      }
++      if (Result == -1 && errno == EINVAL) {
++        ssize_t vlen = ReadVirtLinkAt(qdir, qpath, buf, bufsiz);
++        if (vlen > 0) {
++          return std::min<size_t>(static_cast<size_t>(vlen), bufsiz);
++        }
++        errno = EINVAL;
++      }
++    }
++#endif
+   }
+ 
+   // We might have read a /proc/self/fd/* link. If so, strip the RootFS prefix from it.
+@@ -921,6 +1322,9 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
+     FDPathTmpData TmpFilename;
+     auto Path = GetEmulatedFDPath(dirfs, SelfPath, false, TmpFilename);
+     if (Path.FD != -1) {
++#ifdef __OHOS__
++      fd = OpenInRootFS(Path.FD, Path.Path, flags, mode);
++#else
+       FEX::HLE::open_how how = {
+         .flags = (uint64_t)flags,
+         .mode = (flags & (O_CREAT | O_TMPFILE)) ? mode & 07777 : 0, // openat2() is stricter about this,
+@@ -932,22 +1336,78 @@ uint64_t FileManager::Openat([[maybe_unused]] int dirfs, const char* pathname, i
+         // just punt and do the access without RESOLVE_IN_ROOT.
+         fd = ::syscall(SYSCALL_DEF(openat), Path.FD, Path.Path, flags, mode);
+       }
++#endif
+     }
+ 
+     // Open through RootFS failed (probably nonexistent), so open directly.
+     if (fd == -1) {
++#ifdef __OHOS__
++      const bool follow = (flags & O_NOFOLLOW) == 0;
++      int rdir = dirfs;
++      fextl::string rpath;
++      if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfs, SelfPath, follow, rdir, rpath)) {
++        if (!follow && ReadVirtLinkAt(rdir, rpath.c_str(), nullptr, 0) > 0) {
++          errno = ELOOP;
++          return -1;
++        }
++        fd = ::syscall(SYSCALL_DEF(openat), rdir, rpath.c_str(), flags, mode);
++      } else {
++        if (!follow && ReadVirtLinkAt(dirfs, SelfPath, nullptr, 0) > 0) {
++          errno = ELOOP;
++          return -1;
++        }
++        fd = ::syscall(SYSCALL_DEF(openat), dirfs, SelfPath, flags, mode);
++        if (fd == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfs, SelfPath, follow, rdir, rpath)) {
++          if (!follow && ReadVirtLinkAt(rdir, rpath.c_str(), nullptr, 0) > 0) {
++            errno = ELOOP;
++            return -1;
++          }
++          fd = ::syscall(SYSCALL_DEF(openat), rdir, rpath.c_str(), flags, mode);
++        } else if (fd >= 0 && follow) {
++          struct stat st {};
++          if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && IsVirtLinkSize(static_cast<uint64_t>(st.st_size)) &&
++              ResolveVirtLinks(dirfs, SelfPath, true, rdir, rpath)) {
++            ::close(fd);
++            fd = ::syscall(SYSCALL_DEF(openat), rdir, rpath.c_str(), flags, mode);
++          }
++        }
++      }
++#else
+       fd = ::syscall(SYSCALL_DEF(openat), dirfs, SelfPath, flags, mode);
++#endif
+     }
+ 
+     ReplaceEmuFd(fd, flags, mode);
+   } else {
++#ifdef __OHOS__
++    const bool follow = (flags & O_NOFOLLOW) == 0;
++    int rdir = dirfs;
++    fextl::string rpath;
++    if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfs, SelfPath, follow, rdir, rpath)) {
++      if (!follow && ReadVirtLinkAt(rdir, rpath.c_str(), nullptr, 0) > 0) {
++        errno = ELOOP;
++        return -1;
++      }
++      fd = ::syscall(SYSCALL_DEF(openat), rdir, rpath.c_str(), flags, mode);
++    } else {
++      fd = ::syscall(SYSCALL_DEF(openat), dirfs, SelfPath, flags, mode);
++      if (fd == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfs, SelfPath, follow, rdir, rpath)) {
++        fd = ::syscall(SYSCALL_DEF(openat), rdir, rpath.c_str(), flags, mode);
++      }
++    }
++#else
+     fd = ::syscall(SYSCALL_DEF(openat), dirfs, SelfPath, flags, mode);
++#endif
+   }
+ 
+   return fd;
+ }
+ 
+ uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_how* how, size_t usize) {
++#ifdef __OHOS__
++  errno = ENOSYS;
++  return -1;
++#else
+   auto NewPath = GetSelf(pathname);
+   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+ 
+@@ -981,6 +1441,7 @@ uint64_t FileManager::Openat2(int dirfs, const char* pathname, FEX::HLE::open_ho
+   }
+ 
+   return fd;
++#endif
+ }
+ 
+ uint64_t FileManager::Statx(int dirfd, const char* pathname, int flags, uint32_t mask, struct statx* statxbuf) {
+@@ -1001,7 +1462,35 @@ uint64_t FileManager::Statx(int dirfd, const char* pathname, int flags, uint32_t
+       return Result;
+     }
+   }
++#ifdef __OHOS__
++  const bool follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
++  int qdir = dirfd;
++  const char* qpath = SelfPath;
++  fextl::string rpath;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfd, SelfPath, follow, qdir, rpath)) {
++    qpath = rpath.c_str();
++  }
++  uint64_t Result = FHU::Syscalls::statx(qdir, qpath, flags, mask, statxbuf);
++  if (Result == -1 && errno == ENOTDIR && qpath == SelfPath && ResolveVirtLinks(dirfd, SelfPath, follow, qdir, rpath)) {
++    qpath = rpath.c_str();
++    Result = FHU::Syscalls::statx(qdir, qpath, flags, mask, statxbuf);
++  }
++  auto* stx = reinterpret_cast<struct ::statx*>(statxbuf);
++  if (Result == 0 && S_ISREG(stx->stx_mode) && IsVirtLinkSize(stx->stx_size)) {
++    if (!follow) {
++      ssize_t tlen = ReadVirtLinkAt(qdir, qpath, nullptr, 0);
++      if (tlen > 0) {
++        stx->stx_mode = (stx->stx_mode & ~S_IFMT) | S_IFLNK | 0777;
++        stx->stx_size = static_cast<uint64_t>(tlen);
++      }
++    } else if (ResolveVirtLinks(qdir, qpath, true, qdir, rpath)) {
++      Result = FHU::Syscalls::statx(qdir, rpath.c_str(), flags, mask, statxbuf);
++    }
++  }
++  return Result;
++#else
+   return FHU::Syscalls::statx(dirfd, SelfPath, flags, mask, statxbuf);
++#endif
+ }
+ 
+ uint64_t FileManager::Mknod(const char* pathname, mode_t mode, dev_t dev) {
+@@ -1047,7 +1536,34 @@ uint64_t FileManager::NewFSStatAt(int dirfd, const char* pathname, struct stat*
+       return Result;
+     }
+   }
++#ifdef __OHOS__
++  const bool follow = (flag & AT_SYMLINK_NOFOLLOW) == 0;
++  int qdir = dirfd;
++  const char* qpath = SelfPath;
++  fextl::string rpath;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfd, SelfPath, follow, qdir, rpath)) {
++    qpath = rpath.c_str();
++  }
++  uint64_t Result = ::fstatat(qdir, qpath, buf, flag);
++  if (Result == -1 && errno == ENOTDIR && qpath == SelfPath && ResolveVirtLinks(dirfd, SelfPath, follow, qdir, rpath)) {
++    qpath = rpath.c_str();
++    Result = ::fstatat(qdir, qpath, buf, flag);
++  }
++  if (Result == 0 && S_ISREG(buf->st_mode) && IsVirtLinkSize(static_cast<uint64_t>(buf->st_size))) {
++    if (!follow) {
++      ssize_t tlen = ReadVirtLinkAt(qdir, qpath, nullptr, 0);
++      if (tlen > 0) {
++        buf->st_mode = (buf->st_mode & ~S_IFMT) | S_IFLNK | 0777;
++        buf->st_size = tlen;
++      }
++    } else if (ResolveVirtLinks(qdir, qpath, true, qdir, rpath)) {
++      Result = ::fstatat(qdir, rpath.c_str(), buf, flag);
++    }
++  }
++  return Result;
++#else
+   return ::fstatat(dirfd, SelfPath, buf, flag);
++#endif
+ }
+ 
+ uint64_t FileManager::NewFSStatAt64(int dirfd, const char* pathname, struct stat64* buf, int flag) {
+@@ -1067,9 +1583,171 @@ uint64_t FileManager::NewFSStatAt64(int dirfd, const char* pathname, struct stat
+       return Result;
+     }
+   }
++#ifdef __OHOS__
++  const bool follow = (flag & AT_SYMLINK_NOFOLLOW) == 0;
++  int qdir = dirfd;
++  const char* qpath = SelfPath;
++  fextl::string rpath;
++  if (MightHaveVirtLink(SelfPath) && ResolveVirtLinks(dirfd, SelfPath, follow, qdir, rpath)) {
++    qpath = rpath.c_str();
++  }
++  uint64_t Result = ::fstatat64(qdir, qpath, buf, flag);
++  if (Result == -1 && errno == ENOTDIR && qpath == SelfPath && ResolveVirtLinks(dirfd, SelfPath, follow, qdir, rpath)) {
++    qpath = rpath.c_str();
++    Result = ::fstatat64(qdir, qpath, buf, flag);
++  }
++  if (Result == 0 && S_ISREG(buf->st_mode) && IsVirtLinkSize(static_cast<uint64_t>(buf->st_size))) {
++    if (!follow) {
++      ssize_t tlen = ReadVirtLinkAt(qdir, qpath, nullptr, 0);
++      if (tlen > 0) {
++        buf->st_mode = (buf->st_mode & ~S_IFMT) | S_IFLNK | 0777;
++        buf->st_size = tlen;
++      }
++    } else if (ResolveVirtLinks(qdir, qpath, true, qdir, rpath)) {
++      Result = ::fstatat64(qdir, rpath.c_str(), buf, flag);
++    }
++  }
++  return Result;
++#else
+   return ::fstatat64(dirfd, SelfPath, buf, flag);
++#endif
++}
++
++#ifdef __OHOS__
++uint64_t FileManager::SymlinkAt(const char* target, int newdirfd, const char* linkpath) {
++  int rdir = newdirfd;
++  const char* rpath_ptr = linkpath;
++  fextl::string rpath;
++  if (ResolveVirtLinks(newdirfd, linkpath, false, rdir, rpath)) {
++    rpath_ptr = rpath.c_str();
++  }
++  uint64_t Result = ::symlinkat(target, rdir, rpath_ptr);
++  if (Result == 0 || (errno != EACCES && errno != EPERM)) {
++    return Result;
++  }
++  const int saved_err = errno;
++  if (!target || !*target || strlen(target) >= PATH_MAX) {
++    errno = saved_err;
++    return -1;
++  }
++  int fd = ::openat(rdir, rpath_ptr, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++  if (fd < 0) {
++    return -1;
++  }
++  char buf[sizeof(kHdVirtLinkMagic) + PATH_MAX];
++  const size_t tlen = strlen(target);
++  memcpy(buf, kHdVirtLinkMagic, sizeof(kHdVirtLinkMagic));
++  memcpy(buf + sizeof(kHdVirtLinkMagic), target, tlen);
++  const size_t total = sizeof(kHdVirtLinkMagic) + tlen;
++  size_t off = 0;
++  int werr = 0;
++  while (off < total) {
++    ssize_t n = ::write(fd, buf + off, total - off);
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) {
++      werr = n < 0 ? errno : EIO;
++      break;
++    }
++    off += static_cast<size_t>(n);
++  }
++  if (::close(fd) < 0 && !werr) {
++    werr = errno;
++  }
++  if (werr) {
++    ::unlinkat(rdir, rpath_ptr, 0);
++    errno = werr;
++    return -1;
++  }
++  return 0;
++}
++
++uint64_t FileManager::Chdir(const char* pathname) {
++  int rdir = AT_FDCWD;
++  fextl::string rpath;
++  if (MightHaveVirtLink(pathname) && ResolveVirtLinks(AT_FDCWD, pathname, true, rdir, rpath)) {
++    return ::chdir(rpath.c_str());
++  }
++  uint64_t Result = ::chdir(pathname);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(AT_FDCWD, pathname, true, rdir, rpath)) {
++    return ::chdir(rpath.c_str());
++  }
++  return Result;
++}
++
++uint64_t FileManager::MkdirAt(int dirfd, const char* pathname, mode_t mode) {
++  int rdir = dirfd;
++  fextl::string rpath;
++  if (MightHaveVirtLink(pathname) && ResolveVirtLinks(dirfd, pathname, false, rdir, rpath)) {
++    return ::mkdirat(rdir, rpath.c_str(), mode);
++  }
++  uint64_t Result = ::mkdirat(dirfd, pathname, mode);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfd, pathname, false, rdir, rpath)) {
++    return ::mkdirat(rdir, rpath.c_str(), mode);
++  }
++  return Result;
++}
++
++uint64_t FileManager::UnlinkAt(int dirfd, const char* pathname, int flags) {
++  int rdir = dirfd;
++  fextl::string rpath;
++  if (MightHaveVirtLink(pathname) && ResolveVirtLinks(dirfd, pathname, false, rdir, rpath)) {
++    return ::unlinkat(rdir, rpath.c_str(), flags);
++  }
++  uint64_t Result = ::unlinkat(dirfd, pathname, flags);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfd, pathname, false, rdir, rpath)) {
++    return ::unlinkat(rdir, rpath.c_str(), flags);
++  }
++  return Result;
++}
++
++uint64_t FileManager::RenameAt2(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, unsigned int flags) {
++  int od = olddirfd, nd = newdirfd;
++  fextl::string op, np;
++  const char* op_ptr = oldpath;
++  const char* np_ptr = newpath;
++  if (MightHaveVirtLink(oldpath) && ResolveVirtLinks(olddirfd, oldpath, false, od, op)) op_ptr = op.c_str();
++  if (MightHaveVirtLink(newpath) && ResolveVirtLinks(newdirfd, newpath, false, nd, np)) np_ptr = np.c_str();
++  uint64_t Result = flags ? ::syscall(SYSCALL_DEF(renameat2), od, op_ptr, nd, np_ptr, flags)
++                          : ::renameat(od, op_ptr, nd, np_ptr);
++  if (Result == -1 && errno == ENOTDIR) {
++    bool changed = false;
++    if (op_ptr == oldpath && ResolveVirtLinks(olddirfd, oldpath, false, od, op)) { op_ptr = op.c_str(); changed = true; }
++    if (np_ptr == newpath && ResolveVirtLinks(newdirfd, newpath, false, nd, np)) { np_ptr = np.c_str(); changed = true; }
++    if (changed) {
++      Result = flags ? ::syscall(SYSCALL_DEF(renameat2), od, op_ptr, nd, np_ptr, flags)
++                     : ::renameat(od, op_ptr, nd, np_ptr);
++    }
++  }
++  return Result;
++}
++
++uint64_t FileManager::FChmodAt(int dirfd, const char* pathname, mode_t mode) {
++  int rdir = dirfd;
++  fextl::string rpath;
++  if (MightHaveVirtLink(pathname) && ResolveVirtLinks(dirfd, pathname, true, rdir, rpath)) {
++    return ::fchmodat(rdir, rpath.c_str(), mode, 0);
++  }
++  uint64_t Result = ::fchmodat(dirfd, pathname, mode, 0);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(dirfd, pathname, true, rdir, rpath)) {
++    return ::fchmodat(rdir, rpath.c_str(), mode, 0);
++  }
++  return Result;
+ }
+ 
++uint64_t FileManager::Truncate(const char* pathname, off_t length) {
++  int rdir = AT_FDCWD;
++  fextl::string rpath;
++  if (MightHaveVirtLink(pathname) && ResolveVirtLinks(AT_FDCWD, pathname, true, rdir, rpath)) {
++    return ::truncate(rpath.c_str(), length);
++  }
++  uint64_t Result = ::truncate(pathname, length);
++  if (Result == -1 && errno == ENOTDIR && ResolveVirtLinks(AT_FDCWD, pathname, true, rdir, rpath)) {
++    return ::truncate(rpath.c_str(), length);
++  }
++  return Result;
++}
++#endif
++
+ uint64_t FileManager::Setxattr(const char* path, const char* name, const void* value, size_t size, int flags) {
+   auto NewPath = GetSelf(path);
+   const char* SelfPath = NewPath ? NewPath->data() : nullptr;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h
+index b11f096..9029dfb 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h
+@@ -71,6 +71,15 @@ public:
+   uint64_t Mknod(const char* pathname, mode_t mode, dev_t dev);
+   uint64_t NewFSStatAt(int dirfd, const char* pathname, struct stat* buf, int flag);
+   uint64_t NewFSStatAt64(int dirfd, const char* pathname, struct stat64* buf, int flag);
++#ifdef __OHOS__
++  uint64_t SymlinkAt(const char* target, int newdirfd, const char* linkpath);
++  uint64_t Chdir(const char* pathname);
++  uint64_t MkdirAt(int dirfd, const char* pathname, mode_t mode);
++  uint64_t UnlinkAt(int dirfd, const char* pathname, int flags);
++  uint64_t RenameAt2(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, unsigned int flags);
++  uint64_t FChmodAt(int dirfd, const char* pathname, mode_t mode);
++  uint64_t Truncate(const char* pathname, off_t length);
++#endif
+   uint64_t Setxattr(const char* path, const char* name, const void* value, size_t size, int flags);
+   uint64_t LSetxattr(const char* path, const char* name, const void* value, size_t size, int flags);
+   uint64_t Getxattr(const char* path, const char* name, void* value, size_t size);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index b4c7b24..62b3760 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -50,16 +50,54 @@ __attribute__((naked)) static void sigrestore() {
+ 
+ constexpr static uint32_t X86_MINSIGSTKSZ = 2048;
+ 
++#ifdef __OHOS__
++// HongMeng can deliver synchronous signals with an empty uc_stack.
++static thread_local FEX::HLE::ThreadStateObject* SignalThreadState;
++#else
+ static FEX::HLE::ThreadStateObject* GetThreadFromAltStack(const stack_t& alt_stack) {
+   // The thread object lives just before the alt-stack begin.
+   FEX::HLE::ThreadStateObject* ThreadObject {};
+   memcpy(&ThreadObject, reinterpret_cast<void*>(reinterpret_cast<uint64_t>(alt_stack.ss_sp) - 8), sizeof(void*));
+   return ThreadObject;
+ }
++#endif
+ 
+ static void SignalHandlerThunk(int Signal, siginfo_t* Info, void* UContext) {
++#ifdef __OHOS__
++  auto ThreadObject = SignalThreadState;
++  if (!ThreadObject) {
++    // OHOS nativespawn creates background host threads (e.g. OS_IPC_0/1)
++    // before FEX starts. Process-directed async signals (such as SIGCHLD=17
++    // in wineserver) may be delivered to those non-FEX threads, which have
++    // SignalThreadState == nullptr. Only terminate on synchronous fault
++    // signals; for async signals, permanently block the signal on this
++    // non-FEX thread and re-queue it to the process so a FEX thread receives it.
++    switch (Signal) {
++    case SIGSEGV:
++    case SIGBUS:
++    case SIGILL:
++    case SIGFPE:
++    case SIGTRAP:
++    case SIGSYS:
++    case SIGABRT:
++      _exit(128 + Signal);
++    default:
++      if (Signal >= 1 && Signal <= 64) {
++        const uint64_t Bit = 1ULL << (Signal - 1);
++        ::syscall(SYS_rt_sigprocmask, SIG_BLOCK, &Bit, nullptr, sizeof(Bit));
++        if (UContext) {
++          auto* uc = reinterpret_cast<ucontext_t*>(UContext);
++          sigaddset(&uc->uc_sigmask, Signal);
++        }
++        ::syscall(SYS_kill, ::getpid(), Signal);
++      }
++      return;
++    }
++  }
++#else
+   ucontext_t* _context = (ucontext_t*)UContext;
+   auto ThreadObject = GetThreadFromAltStack(_context->uc_stack);
++#endif
+   FEXCORE_PROFILE_ACCUMULATION(ThreadObject->Thread, AccumulatedSignalTime);
+   ThreadObject->SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
+ }
+@@ -1025,6 +1063,9 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
+   FEXCore::Allocator::RegisterTLSData(Thread->Thread);
+ 
+   Thread->SignalInfo.Delegator = this;
++#ifdef __OHOS__
++  SignalThreadState = Thread;
++#endif
+ 
+   // Set up our signal alternative stack
+   // This is per thread rather than per signal
+@@ -1059,6 +1100,9 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
+ }
+ 
+ void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
++#ifdef __OHOS__
++  SignalThreadState = nullptr;
++#endif
+   FEXCore::Allocator::munmap(Thread->SignalInfo.AltStackPtr, SIGSTKSZ * 16);
+ 
+   Thread->SignalInfo.AltStackPtr = nullptr;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a7a432b..08cea9e 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -62,6 +62,14 @@ $end_info$
+ #include <sys/utsname.h>
+ #include <thread>
+ #include <unistd.h>
++#ifdef __OHOS__
++#include <dirent.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#endif
+ 
+ namespace FEX::HLE {
+ class SignalDelegator;
+@@ -458,6 +466,289 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
+     ExecveArgs.emplace_back(nullptr);
+   }
+ 
++#ifdef __OHOS__
++  if (const char* BrokerSocket = ::getenv("HD_FEX_BROKER"); BrokerSocket && *BrokerSocket) {
++    // Wire protocol matching app/entry/src/main/cpp/include/hd_exec_broker.h
++    constexpr size_t kSpecLimit = 128 * 1024;
++    constexpr size_t kFdLimit = 240;
++    struct HdFdTable {
++      uint32_t count;
++      int32_t parent_pid;
++      int32_t target[kFdLimit];
++    };
++    struct HdRequest {
++      HdFdTable files;
++      char spec[kSpecLimit];
++    };
++    struct HdReply {
++      int32_t kind;
++      int32_t value;
++    };
++    enum { kStarted = 1, kExited = 2, kSignal = 3 };
++
++    static volatile sig_atomic_t s_relay_sock = -1;
++    auto is_forwardable = [](int sig) -> bool {
++      switch (sig) {
++        case SIGHUP: case SIGINT: case SIGQUIT: case SIGUSR1: case SIGUSR2:
++        case SIGCONT: case SIGTSTP: case SIGTTIN: case SIGTTOU: case SIGWINCH:
++          return true;
++        default:
++          return false;
++      }
++    };
++    auto relay_handler = +[](int sig) {
++      int saved = errno;
++      const HdReply rep {kSignal, sig};
++      ::send(s_relay_sock, &rep, sizeof(rep), MSG_NOSIGNAL | MSG_DONTWAIT);
++      errno = saved;
++    };
++
++    auto send_msg = [](int sock, const void* data, size_t size, const int* fds, size_t count) -> ssize_t {
++      union {
++        struct cmsghdr align;
++        unsigned char bytes[CMSG_SPACE(sizeof(int) * kFdLimit)];
++      } ctrl;
++      struct iovec iov {const_cast<void*>(data), size};
++      struct msghdr msg {};
++      msg.msg_iov = &iov;
++      msg.msg_iovlen = 1;
++      if (count) {
++        msg.msg_control = ctrl.bytes;
++        msg.msg_controllen = CMSG_SPACE(sizeof(int) * count);
++        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++        cmsg->cmsg_level = SOL_SOCKET;
++        cmsg->cmsg_type = SCM_RIGHTS;
++        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * count);
++        memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * count);
++      }
++      ssize_t n;
++      do {
++        n = ::sendmsg(sock, &msg, MSG_NOSIGNAL);
++      } while (n < 0 && errno == EINTR);
++      return n;
++    };
++
++    auto read_reply = [](int sock, int kind, int* value) -> int {
++      HdReply rep {};
++      ssize_t n;
++      do {
++        n = ::recv(sock, &rep, sizeof(rep), MSG_TRUNC);
++      } while (n < 0 && errno == EINTR);
++      if (n != static_cast<ssize_t>(sizeof(rep)) || rep.kind != kind) {
++        if (n >= 0) errno = EPROTO;
++        return -1;
++      }
++      if (rep.value < 0) {
++        errno = -rep.value;
++        return -1;
++      }
++      *value = rep.value;
++      return 0;
++    };
++
++    int RelayErr = 0;
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    const size_t sock_len = strlen(BrokerSocket);
++    const char* slash = strrchr(BrokerSocket, '/');
++    if (sock_len >= sizeof(addr.sun_path) || !slash) {
++      RelayErr = EINVAL;
++    } else {
++      memcpy(addr.sun_path, BrokerSocket, sock_len + 1);
++      auto Req = std::make_unique<HdRequest>();
++      memset(Req.get(), 0, sizeof(HdRequest));
++      Req->files.parent_pid = ::getppid();
++
++      char log_dir[PATH_MAX];
++      const char* env_log = ::getenv("HD_FEX_LOG_DIR");
++      if (env_log && *env_log) {
++        snprintf(log_dir, sizeof(log_dir), "%s", env_log);
++      } else {
++        snprintf(log_dir, sizeof(log_dir), "%.*s/hd-steam/logs", static_cast<int>(slash - BrokerSocket), BrokerSocket);
++      }
++
++      char cwd[PATH_MAX];
++      if (!::getcwd(cwd, sizeof(cwd))) {
++        snprintf(cwd, sizeof(cwd), "%s", log_dir);
++      }
++
++      // Build argv list (non-null entries from ExecveArgs)
++      fextl::vector<const char*> FinalArgs;
++      for (const char* a : ExecveArgs) {
++        if (!a) break;
++        FinalArgs.emplace_back(a);
++      }
++      if (FinalArgs.empty()) {
++        FinalArgs.emplace_back("FEX");
++        FinalArgs.emplace_back(Filename.c_str());
++      }
++
++      char* out = Req->spec;
++      char* end = Req->spec + kSpecLimit;
++      auto copy_field = [&](const char* s) -> bool {
++        const size_t l = strlen(s) + 1;
++        if (l > static_cast<size_t>(end - out)) {
++          RelayErr = E2BIG;
++          return false;
++        }
++        memcpy(out, s, l);
++        out += l;
++        return true;
++      };
++
++      char argc_buf[24];
++      snprintf(argc_buf, sizeof(argc_buf), "%zu", FinalArgs.size());
++      bool ok = copy_field("HD_FEX_EXEC_V1") && copy_field(cwd) && copy_field(log_dir) && copy_field(argc_buf);
++      for (size_t i = 0; ok && i < FinalArgs.size(); ++i) {
++        ok = copy_field(FinalArgs[i]);
++      }
++
++      // Copy envp, stripping broker-internal PID vars, and preserving essential HarmonyDeck/FEX vars if omitted
++      static constexpr const char* kPreserveVars[] = {
++        "HD_FEX_BROKER",
++        "HD_GAME_SESSION",
++        "HD_FEX_LOG_DIR",
++        "FEX_SERVERSOCKETPATH",
++        "FEX_APP_DATA_LOCATION",
++        "FEX_APP_CONFIG_LOCATION",
++        "FEX_ROOTFS",
++        "OHAUDIO_SOCKET",
++        "VTEST_SOCKET_NAME",
++        "XDG_RUNTIME_DIR",
++        "WAYLAND_DISPLAY",
++      };
++      bool seen_preserve[sizeof(kPreserveVars) / sizeof(kPreserveVars[0])] {};
++      if (EnvpPtr) {
++        for (size_t i = 0; ok && EnvpPtr[i]; ++i) {
++          const char* kv = EnvpPtr[i];
++          if (strncmp(kv, "HD_EXEC_PARENT_PID=", 19) == 0 ||
++              strncmp(kv, "HD_EXEC_PROXY_PID=", 18) == 0 ||
++              strncmp(kv, "HD_KEEP_OPEN_FD=", 16) == 0) {
++            continue;
++          }
++          for (size_t p = 0; p < sizeof(kPreserveVars) / sizeof(kPreserveVars[0]); ++p) {
++            const size_t klen = strlen(kPreserveVars[p]);
++            if (strncmp(kv, kPreserveVars[p], klen) == 0 && kv[klen] == '=') {
++              seen_preserve[p] = true;
++            }
++          }
++          ok = copy_field(kv);
++        }
++      }
++      for (size_t p = 0; ok && p < sizeof(kPreserveVars) / sizeof(kPreserveVars[0]); ++p) {
++        if (!seen_preserve[p]) {
++          if (const char* val = ::getenv(kPreserveVars[p]); val && *val) {
++            fextl::string entry = fextl::fmt::format("{}={}", kPreserveVars[p], val);
++            ok = copy_field(entry.c_str());
++          }
++        }
++      }
++
++      int fds[kFdLimit];
++      if (ok) {
++        DIR* dir = ::opendir("/proc/self/fd");
++        if (!dir) {
++          RelayErr = errno;
++          ok = false;
++        } else {
++          const int dir_fd = ::dirfd(dir);
++          struct dirent* ent;
++          while ((ent = ::readdir(dir)) != nullptr) {
++            char* ep = nullptr;
++            long fd = strtol(ent->d_name, &ep, 10);
++            if (*ep || fd < 0 || fd >= INT_MAX || fd == dir_fd) continue;
++            int fl = ::fcntl(static_cast<int>(fd), F_GETFD);
++            if (fl < 0 || (fl & FD_CLOEXEC)) continue;
++            if (Req->files.count >= kFdLimit) {
++              RelayErr = EMFILE;
++              ok = false;
++              break;
++            }
++            Req->files.target[Req->files.count] = static_cast<int32_t>(fd);
++            fds[Req->files.count++] = static_cast<int>(fd);
++          }
++          ::closedir(dir);
++        }
++      }
++
++      if (ok) {
++        const size_t spec_size = static_cast<size_t>(out - Req->spec);
++        int sock = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++        if (sock < 0) {
++          RelayErr = errno;
++        } else {
++          int guest_pid = -1;
++          if (::connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 ||
++              send_msg(sock, Req.get(), sizeof(Req->files) + spec_size, fds, Req->files.count) < 0 ||
++              read_reply(sock, kStarted, &guest_pid) < 0) {
++            RelayErr = errno;
++            ::close(sock);
++          } else {
++            // Broker has started the new FEX NCP. Become a signal/exit relay proxy.
++            s_relay_sock = sock;
++            struct sigaction dfl {};
++            dfl.sa_handler = SIG_DFL;
++            sigemptyset(&dfl.sa_mask);
++            struct sigaction fwd {};
++            fwd.sa_handler = relay_handler;
++            sigemptyset(&fwd.sa_mask);
++            for (int sig = 1; sig < NSIG; ++sig) {
++              if (sig == SIGKILL || sig == SIGSTOP) continue;
++              ::sigaction(sig, is_forwardable(sig) ? &fwd : &dfl, nullptr);
++            }
++            sigset_t empty_mask;
++            sigemptyset(&empty_mask);
++            ::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
++
++            const char* prog = FinalArgs.size() > 1 ? FinalArgs[1] : FinalArgs[0];
++            const char* pname = strrchr(prog, '/');
++            ::prctl(PR_SET_NAME, pname ? pname + 1 : prog, 0, 0, 0);
++
++            // Close all handed-off guest FDs and any CLOEXEC pipe (e.g. FEX vfork
++            // wakeup pipe) via raw SYS_close so OHOS musl fdsan never aborts on
++            // appspawn-owned descriptors, while preserving keep_fd (e.g. wineserver).
++            int keep_fd = -1;
++            if (const char* keep_env = ::getenv("HD_KEEP_OPEN_FD"); keep_env && *keep_env) {
++              keep_fd = atoi(keep_env);
++            }
++            for (size_t i = 0; i < Req->files.count; ++i) {
++              int gfd = fds[i];
++              if (gfd != sock && gfd != keep_fd) {
++                ::syscall(SYS_close, gfd);
++              }
++            }
++            if (DIR* d = ::opendir("/proc/self/fd")) {
++              const int dfd = ::dirfd(d);
++              struct dirent* e;
++              while ((e = ::readdir(d)) != nullptr) {
++                char* ep = nullptr;
++                long fd = strtol(e->d_name, &ep, 10);
++                if (!*ep && fd >= 0 && fd < INT_MAX && fd != dfd && fd != sock && fd != keep_fd) {
++                  struct stat st {};
++                  if (::fstat(static_cast<int>(fd), &st) == 0 && S_ISFIFO(st.st_mode)) {
++                    ::syscall(SYS_close, static_cast<int>(fd));
++                  }
++                }
++              }
++              ::closedir(d);
++            }
++
++            int status = 125;
++            if (read_reply(sock, kExited, &status) < 0) {
++              ::_exit(125);
++            }
++            ::_exit(status);
++          }
++        }
++      }
++    }
++
++    CloseSeccompFD();
++    CloseFDExecFD();
++    return -static_cast<uint64_t>(RelayErr ? RelayErr : EIO);
++  }
++#endif
++
+   Result = ::syscall(SYS_execveat, Args.dirfd, "/proc/self/exe", const_cast<char* const*>(ExecveArgs.data()), EnvpPtr, Args.flags);
+   CloseSeccompFD();
+   CloseFDExecFD();
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/FS.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/FS.cpp
+index 64c9aae..e44c326 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/FS.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/FS.cpp
+@@ -22,17 +22,29 @@ $end_info$
+ namespace FEX::HLE {
+ void RegisterFS(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL(rename, [](FEXCore::Core::CpuStateFrame* Frame, const char* oldpath, const char* newpath) -> uint64_t {
++#ifdef __OHOS__
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.RenameAt2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
++#else
+     uint64_t Result = ::rename(oldpath, newpath);
++#endif
+     SYSCALL_ERRNO();
+   });
+ 
+   REGISTER_SYSCALL_IMPL(mkdir, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, mode_t mode) -> uint64_t {
++#ifdef __OHOS__
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.MkdirAt(AT_FDCWD, pathname, mode);
++#else
+     uint64_t Result = ::mkdir(pathname, mode);
++#endif
+     SYSCALL_ERRNO();
+   });
+ 
+   REGISTER_SYSCALL_IMPL(rmdir, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname) -> uint64_t {
++#ifdef __OHOS__
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.UnlinkAt(AT_FDCWD, pathname, AT_REMOVEDIR);
++#else
+     uint64_t Result = ::rmdir(pathname);
++#endif
+     SYSCALL_ERRNO();
+   });
+ 
+@@ -42,12 +54,20 @@ void RegisterFS(FEX::HLE::SyscallHandler* Handler) {
+   });
+ 
+   REGISTER_SYSCALL_IMPL(unlink, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname) -> uint64_t {
++#ifdef __OHOS__
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.UnlinkAt(AT_FDCWD, pathname, 0);
++#else
+     uint64_t Result = ::unlink(pathname);
++#endif
+     SYSCALL_ERRNO();
+   });
+ 
+   REGISTER_SYSCALL_IMPL(symlink, [](FEXCore::Core::CpuStateFrame* Frame, const char* target, const char* linkpath) -> uint64_t {
++#ifdef __OHOS__
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.SymlinkAt(target, AT_FDCWD, linkpath);
++#else
+     uint64_t Result = ::symlink(target, linkpath);
++#endif
+     SYSCALL_ERRNO();
+   });
+ 
+@@ -57,7 +77,11 @@ void RegisterFS(FEX::HLE::SyscallHandler* Handler) {
+   });
+ 
+   REGISTER_SYSCALL_IMPL(chmod, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, mode_t mode) -> uint64_t {
++#ifdef __OHOS__
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.FChmodAt(AT_FDCWD, pathname, mode);
++#else
+     uint64_t Result = ::chmod(pathname, mode);
++#endif
+     SYSCALL_ERRNO();
+   });
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+index 11ff163..dd0266d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+@@ -238,9 +238,23 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL(flock, SyscallPassthrough2<SYSCALL_DEF(flock)>);
+   REGISTER_SYSCALL_IMPL(fsync, SyscallPassthrough1<SYSCALL_DEF(fsync)>);
+   REGISTER_SYSCALL_IMPL(fdatasync, SyscallPassthrough1<SYSCALL_DEF(fdatasync)>);
++#ifdef __OHOS__
++  REGISTER_SYSCALL_IMPL(truncate, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname, off_t length) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Truncate(pathname, length);
++    SYSCALL_ERRNO();
++  });
++#else
+   REGISTER_SYSCALL_IMPL(truncate, SyscallPassthrough2<SYSCALL_DEF(truncate)>);
++#endif
+   REGISTER_SYSCALL_IMPL(getcwd, SyscallPassthrough2<SYSCALL_DEF(getcwd)>);
++#ifdef __OHOS__
++  REGISTER_SYSCALL_IMPL(chdir, [](FEXCore::Core::CpuStateFrame* Frame, const char* pathname) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.Chdir(pathname);
++    SYSCALL_ERRNO();
++  });
++#else
+   REGISTER_SYSCALL_IMPL(chdir, SyscallPassthrough1<SYSCALL_DEF(chdir)>);
++#endif
+   REGISTER_SYSCALL_IMPL(fchdir, SyscallPassthrough1<SYSCALL_DEF(fchdir)>);
+   REGISTER_SYSCALL_IMPL(fchmod, SyscallPassthrough2<SYSCALL_DEF(fchmod)>);
+   REGISTER_SYSCALL_IMPL(fchown, SyscallPassthrough3<SYSCALL_DEF(fchown)>);
+@@ -315,6 +329,31 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL(inotify_add_watch, SyscallPassthrough3<SYSCALL_DEF(inotify_add_watch)>);
+   REGISTER_SYSCALL_IMPL(inotify_rm_watch, SyscallPassthrough2<SYSCALL_DEF(inotify_rm_watch)>);
+   REGISTER_SYSCALL_IMPL(migrate_pages, SyscallPassthrough4<SYSCALL_DEF(migrate_pages)>);
++#ifdef __OHOS__
++  REGISTER_SYSCALL_IMPL(mkdirat, [](FEXCore::Core::CpuStateFrame* Frame, int dirfd, const char* pathname, mode_t mode) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.MkdirAt(dirfd, pathname, mode);
++    SYSCALL_ERRNO();
++  });
++  REGISTER_SYSCALL_IMPL(mknodat, SyscallPassthrough4<SYSCALL_DEF(mknodat)>);
++  REGISTER_SYSCALL_IMPL(fchownat, SyscallPassthrough5<SYSCALL_DEF(fchownat)>);
++  REGISTER_SYSCALL_IMPL(unlinkat, [](FEXCore::Core::CpuStateFrame* Frame, int dirfd, const char* pathname, int flags) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.UnlinkAt(dirfd, pathname, flags);
++    SYSCALL_ERRNO();
++  });
++  REGISTER_SYSCALL_IMPL(renameat, [](FEXCore::Core::CpuStateFrame* Frame, int olddirfd, const char* oldpath, int newdirfd, const char* newpath) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.RenameAt2(olddirfd, oldpath, newdirfd, newpath, 0);
++    SYSCALL_ERRNO();
++  });
++  REGISTER_SYSCALL_IMPL(linkat, SyscallPassthrough5<SYSCALL_DEF(linkat)>);
++  REGISTER_SYSCALL_IMPL(symlinkat, [](FEXCore::Core::CpuStateFrame* Frame, const char* target, int newdirfd, const char* linkpath) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.SymlinkAt(target, newdirfd, linkpath);
++    SYSCALL_ERRNO();
++  });
++  REGISTER_SYSCALL_IMPL(fchmodat, [](FEXCore::Core::CpuStateFrame* Frame, int dirfd, const char* pathname, mode_t mode) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.FChmodAt(dirfd, pathname, mode);
++    SYSCALL_ERRNO();
++  });
++#else
+   REGISTER_SYSCALL_IMPL(mkdirat, SyscallPassthrough3<SYSCALL_DEF(mkdirat)>);
+   REGISTER_SYSCALL_IMPL(mknodat, SyscallPassthrough4<SYSCALL_DEF(mknodat)>);
+   REGISTER_SYSCALL_IMPL(fchownat, SyscallPassthrough5<SYSCALL_DEF(fchownat)>);
+@@ -323,6 +362,7 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL(linkat, SyscallPassthrough5<SYSCALL_DEF(linkat)>);
+   REGISTER_SYSCALL_IMPL(symlinkat, SyscallPassthrough3<SYSCALL_DEF(symlinkat)>);
+   REGISTER_SYSCALL_IMPL(fchmodat, SyscallPassthrough3<SYSCALL_DEF(fchmodat)>);
++#endif
+   REGISTER_SYSCALL_IMPL(unshare, SyscallPassthrough1<SYSCALL_DEF(unshare)>);
+   REGISTER_SYSCALL_IMPL(splice, SyscallPassthrough6<SYSCALL_DEF(splice)>);
+   REGISTER_SYSCALL_IMPL(tee, SyscallPassthrough4<SYSCALL_DEF(tee)>);
+@@ -343,7 +383,14 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
+   REGISTER_SYSCALL_IMPL(kcmp, SyscallPassthrough5<SYSCALL_DEF(kcmp)>);
+   REGISTER_SYSCALL_IMPL(sched_setattr, SyscallPassthrough3<SYSCALL_DEF(sched_setattr)>);
+   REGISTER_SYSCALL_IMPL(sched_getattr, SyscallPassthrough4<SYSCALL_DEF(sched_getattr)>);
++#ifdef __OHOS__
++  REGISTER_SYSCALL_IMPL(renameat2, [](FEXCore::Core::CpuStateFrame* Frame, int olddirfd, const char* oldpath, int newdirfd, const char* newpath, unsigned int flags) -> uint64_t {
++    uint64_t Result = FEX::HLE::_SyscallHandler->FM.RenameAt2(olddirfd, oldpath, newdirfd, newpath, flags);
++    SYSCALL_ERRNO();
++  });
++#else
+   REGISTER_SYSCALL_IMPL(renameat2, SyscallPassthrough5<SYSCALL_DEF(renameat2)>);
++#endif
+   REGISTER_SYSCALL_IMPL(getrandom, SyscallPassthrough3<SYSCALL_DEF(getrandom)>);
+   REGISTER_SYSCALL_IMPL(memfd_create, SyscallPassthrough2<SYSCALL_DEF(memfd_create)>);
+   REGISTER_SYSCALL_IMPL(membarrier, SyscallPassthrough2<SYSCALL_DEF(membarrier)>);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 94bdd37..5f5e311 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -23,14 +23,26 @@ $end_info$
+ #include "LinuxSyscalls/SignalDelegator.h"
+ 
+ #include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/Utils/Allocator.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXHeaderUtils/Filesystem.h>
++#include <FEXHeaderUtils/Memory.h>
+ #include <Linux/Utils/ELFParser.h>
+ 
+ namespace FEX::HLE {
++static int HostProtectionForGuestMemory(int Prot) {
++#ifdef __OHOS__
++  // The JIT reads x86 instructions as data. Only the translated host code needs executable pages.
++  if (Prot & PROT_EXEC) {
++    return (Prot & ~PROT_EXEC) | PROT_READ;
++  }
++#endif
++  return Prot;
++}
++
+ static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThreadState& Thread, FEXCore::MappedCodeCacheFile& Code,
+                                                    uintptr_t FaultAddress) {
+   FEXCORE_PROFILE_SCOPED("Load code cache page");
+@@ -306,6 +318,16 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+                                 int fd, off_t offset) {
+   LOGMAN_THROW_A_FMT(Is64Bit || (length >> 32) == 0, "values must fit to 32 bits");
+ 
++#ifdef __OHOS__
++  if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
++    const auto Address = reinterpret_cast<uintptr_t>(addr);
++    const auto AddressSpaceEnd = 1ULL << FEXCore::Allocator::GetHostVABits();
++    if (Address >= AddressSpaceEnd || length > AddressSpaceEnd - Address) {
++      return reinterpret_cast<void*>(-ENOMEM);
++    }
++  }
++#endif
++
+   uint64_t Result;
+   size_t Size = FEXCore::AlignUp(length, FEXCore::Utils::FEX_PAGE_SIZE);
+   std::optional<LateApplyExtendedVolatileMetadata> LateMetadata = std::nullopt;
+@@ -319,15 +341,16 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+     //       us to be more optimal by using GuardSignalDeferringSection instead
+     auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(VMATracking.Mutex, Thread);
+ 
++    const int HostProt = HostProtectionForGuestMemory(prot);
+     bool Map32Bit = !Is64Bit || (flags & FEX::HLE::X86_64_MAP_32BIT);
+     if (Map32Bit) {
+-      Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, prot, flags, fd, offset);
++      Result = (uint64_t)Get32BitAllocator()->Mmap((void*)addr, length, HostProt, flags, fd, offset);
+       if (FEX::HLE::HasSyscallError(Result)) {
+         return reinterpret_cast<void*>(Result);
+       }
+       LOGMAN_THROW_A_FMT(Is64Bit || (Result >> 32) == 0 || (Result >> 32) == 0xFFFFFFFF, "values must fit to 32 bits");
+     } else {
+-      Result = reinterpret_cast<uint64_t>(::mmap(reinterpret_cast<void*>(addr), length, prot, flags, fd, offset));
++      Result = reinterpret_cast<uint64_t>(FHU::Memory::Mmap(addr, length, HostProt, flags, fd, offset));
+       if (Result == ~0ULL) {
+         return reinterpret_cast<void*>(-errno);
+       }
+@@ -473,7 +496,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+ 
+   {
+     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
+-    Result = ::mprotect(addr, len, prot);
++    Result = ::mprotect(addr, len, HostProtectionForGuestMemory(prot));
+     if (Result == -1) {
+       return -errno;
+     }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+index 8b9c259..4c53fcd 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Utils/Threads.cpp
+@@ -7,6 +7,7 @@
+ #include <FEXCore/Utils/LongJump.h>
+ #include <FEXCore/Utils/Threads.h>
+ #include <FEXHeaderUtils/Syscalls.h>
++#include <atomic>
+ #include <sys/resource.h>
+ 
+ namespace FEX::LinuxEmulation::Threads {
+@@ -215,7 +216,15 @@ namespace PThreads {
+       // The cause of this race condition is from glibc associating a DTV/TLS region with a stack region until the kernel clears the
+       // `set_tid_address` address construct. If the stack is reused before the address is set to zero, then glibc won't initialize the new thread's
+       // DTV/TLS region, resulting in TLS usage crashing.
++#ifdef __OHOS__
++      // OHOS musl defines PTHREAD_STACK_MIN as 2048 bytes, which is smaller than
++      // ARM64 MINSIGSTKSZ (6144) and too small for thread teardown (TM.DestroyThread).
++      // Match glibc aarch64's 128 KiB minimum stack size.
++      constexpr size_t MinPthreadStack = 128 * 1024;
++      pthread_attr_setstacksize(&Attr, PTHREAD_STACK_MIN > MinPthreadStack ? PTHREAD_STACK_MIN : MinPthreadStack);
++#else
+       pthread_attr_setstacksize(&Attr, PTHREAD_STACK_MIN);
++#endif
+       uint64_t OldMask;
+       bool BlockingSignals = Flags.Internal;
+       if (BlockingSignals) {
+@@ -232,6 +241,9 @@ namespace PThreads {
+     }
+ 
+     bool joinable() override {
++      if (Detached.load(std::memory_order_acquire)) {
++        return false;
++      }
+       pthread_attr_t Attr {};
+       if (pthread_getattr_np(Thread, &Attr) == 0) {
+         int AttachState {};
+@@ -247,11 +259,24 @@ namespace PThreads {
+     }
+ 
+     bool join(void** ret) override {
++      if (Detached.exchange(true, std::memory_order_acq_rel)) {
++        return false;
++      }
+       return pthread_join(Thread, ret) == 0;
+     }
+ 
+     bool detach() override {
+-      return pthread_detach(Thread) == 0;
++      // Musl's pthread_detach calls pthread_join on an already-detached thread,
++      // which unmaps the live thread's own stack if called twice (InitializeThread
++      // and ThreadManager::HandleThreadDeletion both call detach()).
++      if (Detached.exchange(true, std::memory_order_acq_rel)) {
++        return true;
++      }
++      pthread_t Target = Thread;
++      if (!Target) {
++        Target = pthread_self();
++      }
++      return pthread_detach(Target) == 0;
+     }
+ 
+     bool IsSelf() override {
+@@ -300,7 +325,8 @@ namespace PThreads {
+     }
+ 
+   private:
+-    pthread_t Thread;
++    pthread_t Thread {};
++    std::atomic<bool> Detached {false};
+     StackTracker* STracker;
+     FEXCore::Threads::ThreadFunc UserFunc;
+     void* UserArg;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h
+index 52ef4e6..1652039 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/Types.h
+@@ -1146,7 +1146,11 @@ struct FEX_ANNOTATE("fex-match") sigevent32 {
+     val.sigev_notify = sigev_notify;
+ 
+     if (sigev_notify == SIGEV_THREAD_ID) {
++#if defined(__OHOS__) || !defined(sigev_notify_thread_id)
++      // OHOS musl sigevent lacks sigev_notify_thread_id; proper support is a TODO.
++#else
+       val.sigev_notify_thread_id = _sigev_un._tid;
++#endif
+     } else if (sigev_notify == SIGEV_THREAD) {
+       val.sigev_notify_function = reinterpret_cast<void (*)(sigval)>(_sigev_un._sigev_thread._function);
+       val.sigev_notify_attributes = reinterpret_cast<pthread_attr_t*>(_sigev_un._sigev_thread._attribute);
+@@ -1160,7 +1164,11 @@ struct FEX_ANNOTATE("fex-match") sigevent32 {
+     sigev_notify = val.sigev_notify;
+ 
+     if (sigev_notify == SIGEV_THREAD_ID) {
++#if defined(__OHOS__)
++      // OHOS musl sigevent lacks sigev_notify_thread_id; proper support is a TODO.
++#else
+       _sigev_un._tid = val.sigev_notify_thread_id;
++#endif
+     } else if (sigev_notify == SIGEV_THREAD) {
+       _sigev_un._sigev_thread._function = static_cast<uint32_t>(reinterpret_cast<uint64_t>(val.sigev_notify_function));
+       _sigev_un._sigev_thread._attribute = static_cast<uint32_t>(reinterpret_cast<uint64_t>(val.sigev_notify_attributes));

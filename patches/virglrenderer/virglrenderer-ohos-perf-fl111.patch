@@ -1,0 +1,282 @@
+diff --git a/src/meson.build b/src/meson.build
+index a42629e..b07ac3a 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -213,7 +213,7 @@ if with_venus
+    virgl_sources += venus_codegen
+    virgl_depends += [venus_dep]
+    if cc.get_define('__OHOS__') != ''
+-      virgl_depends += [cc.find_library('native_window'), cc.find_library('native_buffer')]
++      virgl_depends += [cc.find_library('native_window'), cc.find_library('native_buffer'), cc.find_library('qos')]
+    endif
+    if with_host_darwin
+       virgl_sources += ['venus/vkr_metal_helpers.m']
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 82aa587..b9b0922 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -791,6 +791,7 @@ vkr_context_create(uint32_t ctx_id,
+    if (mtx_init(&ctx->shadow_generation_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_shadow_generation_mutex;
+    list_inithead(&ctx->shadow_dirty_memories);
++   atomic_init(&ctx->shadow_memory_count, 0);
+ #endif
+ 
+    ctx->object_table = _mesa_hash_table_create(NULL, vkr_hash_u64, vkr_key_u64_equal);
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 21d564d..ba0c699 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -99,6 +99,7 @@ struct vkr_context {
+ 
+    mtx_t shadow_generation_mutex;
+    struct list_head shadow_dirty_memories;
++   atomic_uint shadow_memory_count;
+ #endif
+ 
+    mtx_t resource_mutex;
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 3946b6b..baab8bf 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -209,6 +209,34 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
+       vkr_log("  final ext[%u]: %s", i, args->pCreateInfo->ppEnabledExtensionNames[i]);
+ 
++#ifdef __OHOS__
++   VkPhysicalDeviceFeatures local_enabled_features;
++   if (physical_dev->ohos_native_blob) {
++      if (!physical_dev->host_features_valid) {
++         vk->GetPhysicalDeviceFeatures(physical_dev->base.handle.physical_device,
++                                       &physical_dev->host_features);
++         physical_dev->host_features_valid = true;
++      }
++      if (args->pCreateInfo->pEnabledFeatures) {
++         local_enabled_features = *args->pCreateInfo->pEnabledFeatures;
++         local_enabled_features.vertexPipelineStoresAndAtomics &=
++            physical_dev->host_features.vertexPipelineStoresAndAtomics;
++         local_enabled_features.variableMultisampleRate &=
++            physical_dev->host_features.variableMultisampleRate;
++         ((VkDeviceCreateInfo *)args->pCreateInfo)->pEnabledFeatures =
++            &local_enabled_features;
++      }
++      VkPhysicalDeviceFeatures2 *feat2 = (VkPhysicalDeviceFeatures2 *)vkr_find_struct(
++         args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
++      if (feat2) {
++         feat2->features.vertexPipelineStoresAndAtomics &=
++            physical_dev->host_features.vertexPipelineStoresAndAtomics;
++         feat2->features.variableMultisampleRate &=
++            physical_dev->host_features.variableMultisampleRate;
++      }
++   }
++#endif
++
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 70dae9e..89acbed 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -1746,6 +1746,9 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
+       mem->host_map = NULL;
+    }
+    if (mem->shadow_map) {
++      if (mem->context)
++         atomic_fetch_sub_explicit(&mem->context->shadow_memory_count, 1,
++                                   memory_order_relaxed);
+       munmap(mem->shadow_map, mem->shadow_size);
+       mem->shadow_map = NULL;
+    }
+@@ -1932,6 +1935,9 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       mem->shadow_map = shadow_map;
+       mem->host_map = host_map;
+       mem->shadow_size = shadow_size;
++      if (mem->context)
++         atomic_fetch_add_explicit(&mem->context->shadow_memory_count, 1,
++                                   memory_order_relaxed);
+       if (host_map) {
+          const bool coherent =
+             mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+@@ -2992,6 +2998,8 @@ vkr_device_memory_requires_deferred_host_wait(struct vkr_context *ctx,
+ #ifdef __OHOS__
+    if (!ctx || !dev)
+       return false;
++   if (!atomic_load_explicit(&ctx->shadow_memory_count, memory_order_relaxed))
++      return false;
+ 
+    bool required = false;
+    mtx_lock(&ctx->object_mutex);
+@@ -3035,6 +3043,8 @@ vkr_device_memory_sync_shadows(struct vkr_context *ctx, bool to_host)
+ {
+    struct vkr_shadow_sync_stats total = { 0 };
+ #ifdef __OHOS__
++   if (!ctx || !atomic_load_explicit(&ctx->shadow_memory_count, memory_order_relaxed))
++      return total;
+    const uint64_t start_ns = vkr_ohos_now_ns();
+    mtx_lock(&ctx->object_mutex);
+    const char *to_host_mode = os_get_option("VKR_WINEHUA_SHADOW_TO_HOST");
+@@ -3150,6 +3160,8 @@ void
+ vkr_device_memory_sync_shadows_from_host(struct vkr_context *ctx)
+ {
+ #ifdef __OHOS__
++   if (!ctx || !atomic_load_explicit(&ctx->shadow_memory_count, memory_order_relaxed))
++      return;
+    const char *mode = os_get_option("VKR_WINEHUA_SHADOW_FROM_HOST");
+    if (mode && (!strcmp(mode, "none") || !strcmp(mode, "disabled") ||
+                 !strcmp(mode, "precise"))) {
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 91dc116..8ea027f 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -165,6 +165,48 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
+    vk->GetPhysicalDeviceProperties2(handle, &props2);
+ }
+ 
++#ifdef __OHOS__
++static void
++vkr_ohos_clamp_memory_heaps(VkPhysicalDeviceMemoryProperties *mem)
++{
++   /* Cap UMA heaps (e.g. Maleoon reporting 31.5 GiB system RAM) so DXVK keeps
++    * a bounded chunk budget instead of retaining multi-GB ION DMA-BUFs. */
++   uint64_t max_mb = 6144;
++   const char *env = os_get_option("HD_VKR_MAX_HEAP_MB");
++   if (env && env[0]) {
++      unsigned long v = strtoul(env, NULL, 10);
++      if (v >= 512 && v <= 32768)
++         max_mb = (uint64_t)v;
++   }
++   const VkDeviceSize limit = (VkDeviceSize)max_mb << 20;
++   for (uint32_t i = 0; i < mem->memoryHeapCount; i++) {
++      if (mem->memoryHeaps[i].size > limit)
++         mem->memoryHeaps[i].size = limit;
++   }
++}
++
++static void
++vkr_ohos_patch_guest_features(struct vkr_physical_device *physical_dev,
++                              VkPhysicalDeviceFeatures *features)
++{
++   if (!features)
++      return;
++   if (!physical_dev->host_features_valid) {
++      physical_dev->host_features = *features;
++      physical_dev->host_features_valid = true;
++   }
++   if (physical_dev->ohos_native_blob) {
++      /* Maleoon 916 natively supports logicOp and R5G6B5/B5G6R5 color attachments
++       * with MSAA, but lacks vertexPipelineStoresAndAtomics & variableMultisampleRate.
++       * Advertise them to guest DXVK so D3D_FEATURE_LEVEL_11_1 is selected (unlocking
++       * B5G6R5_UNormPack16 in Unity 6); vkr_dispatch_vkCreateDevice strips them back
++       * to the real host support bits before calling host vkCreateDevice. */
++      features->vertexPipelineStoresAndAtomics = VK_TRUE;
++      features->variableMultisampleRate = VK_TRUE;
++   }
++}
++#endif
++
+ static void
+ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_dev)
+ {
+@@ -173,6 +215,7 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+ #ifdef __OHOS__
++   vkr_ohos_clamp_memory_heaps(&physical_dev->memory_properties);
+    const char *capture_trace = os_get_option("WINEHUA_VKR_TRACE_CAPTURE");
+    if (capture_trace && capture_trace[0] == '1' && !capture_trace[1]) {
+       const VkPhysicalDeviceMemoryProperties *memory =
+@@ -619,6 +662,9 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures(
+ 
+    vn_replace_vkGetPhysicalDeviceFeatures_args_handle(args);
+    vk->GetPhysicalDeviceFeatures(args->physicalDevice, args->pFeatures);
++#ifdef __OHOS__
++   vkr_ohos_patch_guest_features(physical_dev, args->pFeatures);
++#endif
+ }
+ 
+ static void
+@@ -712,6 +758,10 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures2(
+ 
+    vn_replace_vkGetPhysicalDeviceFeatures2_args_handle(args);
+    vk->GetPhysicalDeviceFeatures2(args->physicalDevice, args->pFeatures);
++#ifdef __OHOS__
++   if (args->pFeatures)
++      vkr_ohos_patch_guest_features(physical_dev, &args->pFeatures->features);
++#endif
+ }
+ 
+ static void
+@@ -760,6 +810,9 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
+       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                              args->pMemoryProperties);
++#ifdef __OHOS__
++      vkr_ohos_clamp_memory_heaps(&args->pMemoryProperties->memoryProperties);
++#endif
+    }
+ }
+ 
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 07af71c..20bdc22 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -38,6 +38,8 @@ struct vkr_physical_device {
+    VkPhysicalDeviceIDProperties id_properties;
+ #ifdef __OHOS__
+    bool winehua_shadow_gpu_upload_quirk;
++   VkPhysicalDeviceFeatures host_features;
++   bool host_features_valid;
+ #endif
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 62e8f60..183d055 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -1000,7 +1000,10 @@ vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
+       submit_start_ns >= previous_submit_end_ns
+       ? (submit_start_ns - previous_submit_end_ns) / 1000 : 0;
+    const uint64_t prepare_start_ns = submit_start_ns;
+-   const bool gpu_upload = vkr_device_memory_gpu_upload_enabled(queue->device);
++   const bool gpu_upload =
++      atomic_load_explicit(&((struct vkr_context *)dispatch->data)->shadow_memory_count,
++                           memory_order_relaxed) != 0 &&
++      vkr_device_memory_gpu_upload_enabled(queue->device);
+    const bool log_submit = perf_trace &&
+       (submit_id <= 8 || !(submit_id % 120));
+    if (log_submit)
+@@ -1424,7 +1427,10 @@ vkr_dispatch_vkQueueSubmit2(struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ #ifdef __OHOS__
+-   const bool gpu_upload = vkr_device_memory_gpu_upload_enabled(queue->device);
++   const bool gpu_upload =
++      atomic_load_explicit(&((struct vkr_context *)dispatch->data)->shadow_memory_count,
++                           memory_order_relaxed) != 0 &&
++      vkr_device_memory_gpu_upload_enabled(queue->device);
+    const bool perf_summary = queue->winehua_perf_summary;
+    VkResult upload_prepare_result = VK_SUCCESS;
+    if (gpu_upload) {
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 96125e3..6976477 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -14,6 +14,7 @@
+ #include "vkr_context.h"
+ 
+ #ifdef __OHOS__
++#include <qos/qos.h>
+ static bool
+ vkr_ohos_ring_trace_enabled(void)
+ {
+@@ -263,6 +264,9 @@ vkr_ring_thread(void *arg)
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#ifdef __OHOS__
++   OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
++#endif
+    if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
+ #ifdef DEBUG
+       /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
