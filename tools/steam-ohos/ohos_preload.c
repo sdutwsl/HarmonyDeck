@@ -12,10 +12,12 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -27,6 +29,35 @@
 #include <unistd.h>
 
 extern char **environ;
+
+#ifdef HD_HAP_BROKER
+#include <sys/wait.h>
+__attribute__((visibility("hidden")))
+int hd_exec_via_broker(const char *socket_path, char *const args[], char *const env[], int notify_fd);
+int hd_proton_via_broker(const char *socket_path, char *const args[], char *const env[], int notify_fd);
+static pid_t guest_pid;
+
+// An unprivileged Xwayland calls these before launching xkbcomp even when
+// real, effective and saved IDs already match. In that case there is no
+// credential transition to perform.
+int setgid(gid_t gid) {
+    static int (*next_setgid)(gid_t);
+    gid_t real, effective, saved;
+    if (gid != 0 && getenv("OHOS_EXEC_BROKER") && getresgid(&real, &effective, &saved) == 0 &&
+        gid == real && gid == effective && gid == saved) return 0;
+    if (!next_setgid) next_setgid = dlsym(RTLD_NEXT, "setgid");
+    return next_setgid(gid);
+}
+
+int setuid(uid_t uid) {
+    static int (*next_setuid)(uid_t);
+    uid_t real, effective, saved;
+    if (uid != 0 && getenv("OHOS_EXEC_BROKER") && getresuid(&real, &effective, &saved) == 0 &&
+        uid == real && uid == effective && uid == saved) return 0;
+    if (!next_setuid) next_setuid = dlsym(RTLD_NEXT, "setuid");
+    return next_setuid(uid);
+}
+#endif
 
 __attribute__((visibility("hidden")))
 char *const *dd_webhelper_argv(const char *path, char *const argv[], char *const envp[]);
@@ -157,6 +188,17 @@ static const char *translate_path(const char *path, char *buf, size_t sz) {
     const char *rest = NULL;
     const char *tmp_dir = get_cfg("OHOS_STEAM_TMP", DEFAULT_STEAM_TMP);
     const char *sysroot = get_cfg("OHOS_STEAM_SYSROOT", DEFAULT_STEAM_SYSROOT);
+    const char *data_dir = getenv("OHOS_STEAM_DATA_DIR");
+    if (data_dir && *data_dir) {
+        const char *home = getenv("HOME");
+        const char *home_rel;
+        // Third-party HAPs cannot create Steam's ~/.steam directory links.
+        if (home && *home && has_prefix(path, home, &home_rel) &&
+            (has_prefix(home_rel, "/.steam/steam", &rest) || has_prefix(home_rel, "/.steam/root", &rest))) {
+            if (snprintf(buf, sz, "%s%s", data_dir, rest) < (int)sz) return buf;
+            return path;
+        }
+    }
 
     if (strcmp(path, "/etc/machine-id") == 0 || strcmp(path, "/var/lib/dbus/machine-id") == 0) {
         if (snprintf(buf, sz, "%s/machine-id", tmp_dir) < (int)sz) return buf;
@@ -449,6 +491,9 @@ int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
 
 __attribute__((constructor))
 static void ohos_preload_init(void) {
+#ifdef HD_HAP_BROKER
+    guest_pid = getpid();
+#endif
     RESOLVE(real_sigaction, int (*)(int, const struct sigaction *, struct sigaction *), "sigaction");
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -820,16 +865,171 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     return r;
 }
 
+static const char singleton_magic[] = "HD_CEF_LINK_V1\n";
+
+static int is_cef_singleton_path(const char *path) {
+    const char *broker = getenv("OHOS_EXEC_BROKER");
+    if (!broker || !*broker || !path) return 0;
+    const char *data = getenv("OHOS_STEAM_DATA_DIR");
+    const char *rest;
+    if (data && *data && has_prefix(path, data, &rest) &&
+        has_prefix(rest, "/config/htmlcache", &rest)) {
+        return strcmp(rest, "/SingletonLock") == 0 || strcmp(rest, "/SingletonCookie") == 0 ||
+               strcmp(rest, "/SingletonSocket") == 0;
+    }
+    const char *tmp = getenv("OHOS_STEAM_TMP");
+    const char chromium_temp[] = "/.org.chromium.";
+    const char steam_temp[] = "/.com.valvesoftware.Steam.";
+    if (tmp && *tmp && has_prefix(path, tmp, &rest) &&
+        (strncmp(rest, chromium_temp, sizeof(chromium_temp) - 1) == 0 ||
+         strncmp(rest, steam_temp, sizeof(steam_temp) - 1) == 0)) {
+        const char *file = strchr(rest + 1, '/');
+        return file && strcmp(file, "/SingletonCookie") == 0;
+    }
+    return 0;
+}
+
+// CEF needs atomic creation and ReadSymbolicLink for its own lock and cookie
+// protocol. Store these records in the HAP profile without changing the
+// kernel's link policy. Normal file deletion still releases the lock.
+static int write_cef_singleton(const char *path, const char *target) {
+    char temp[PATH_MAX], record[PATH_MAX];
+    int n = snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
+    int size = snprintf(record, sizeof(record), "%s%s", singleton_magic, target);
+    if (n < 0 || n >= sizeof(temp) || size < 0 || size >= sizeof(record)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int fd = mkostemp(temp, O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t count;
+    do count = write(fd, record, size); while (count < 0 && errno == EINTR);
+    int error = count == size ? 0 : (count < 0 ? errno : EIO);
+    if (close(fd) < 0 && !error) error = errno;
+    if (!error && renameat2(AT_FDCWD, temp, AT_FDCWD, path, RENAME_NOREPLACE) == 0) return 0;
+    if (!error) error = errno;
+    unlink(temp);
+    errno = error;
+    return -1;
+}
+
+static ssize_t read_cef_singleton(int dirfd, const char *path, char *out, size_t size) {
+    RESOLVE(real_openat, int (*)(int, const char *, int, ...), "openat");
+    int fd = real_openat(dirfd, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    char record[PATH_MAX];
+    ssize_t count = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= sizeof(record)) {
+        do count = read(fd, record, sizeof(record)); while (count < 0 && errno == EINTR);
+    }
+    close(fd);
+    size_t header = sizeof(singleton_magic) - 1;
+    if (count <= (ssize_t)header || memcmp(record, singleton_magic, header) != 0) return -1;
+    size_t length = count - header;
+    if (length > size) length = size;
+    memcpy(out, record + header, length);
+    return length;
+}
+
+static int copy_regular_file_atomic(const char *source, const char *dest) {
+    char staging[PATH_MAX];
+    if (snprintf(staging, sizeof(staging), "%s.XXXXXX", dest) >= sizeof(staging)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    RESOLVE(real_open, int (*)(const char *, int, ...), "open");
+    int input = real_open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (input < 0) return -1;
+    struct stat st;
+    int error = fstat(input, &st) < 0 ? errno : (!S_ISREG(st.st_mode) ? EINVAL : 0);
+    int output = -1;
+    if (!error) {
+        output = mkostemp(staging, O_CLOEXEC);
+        if (output < 0) error = errno;
+    }
+    char buffer[16384];
+    while (!error) {
+        ssize_t count = read(input, buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            error = errno;
+            break;
+        }
+        for (ssize_t offset = 0; offset < count;) {
+            ssize_t written = write(output, buffer + offset, count - offset);
+            if (written > 0) offset += written;
+            else if (written == 0 || errno != EINTR) {
+                error = written < 0 ? errno : EIO;
+                break;
+            }
+        }
+    }
+    close(input);
+    if (output >= 0) {
+        if (!error && fchmod(output, st.st_mode & 0777) < 0) error = errno;
+        if (close(output) < 0 && !error) error = errno;
+        if (!error && renameat2(AT_FDCWD, staging, AT_FDCWD, dest, RENAME_NOREPLACE) == 0) return 0;
+        if (!error) error = errno;
+        unlink(staging);
+    }
+    errno = error;
+    return -1;
+}
+
+// Steam Runtime 4 ships its pressure-vessel commands as relative links to
+// regular files in the same depot. HAP storage can hold copies of these files.
+static int copy_pressure_vessel_command(int result, const char *target, const char *dest) {
+    if (result == 0 || (errno != EACCES && errno != EPERM)) return result;
+    const char *broker = getenv("OHOS_EXEC_BROKER");
+    const char *data = getenv("OHOS_STEAM_DATA_DIR");
+    const char *rel;
+    const char target_prefix[] = "../libexec/steam-runtime-tools-0/";
+    if (!broker || !*broker || !data || !*data || !has_prefix(dest, data, &rel) ||
+        !(has_prefix(rel, "/steamapps/downloading/4183110", &rel) ||
+          has_prefix(rel, "/steamapps/common/SteamLinuxRuntime_4", &rel))) return result;
+
+    int depot_root_len = (int)(rel - dest);
+    const char *name;
+    const char *architecture = "/pressure-vessel-arm64";
+    if (!has_prefix(rel, "/pressure-vessel-arm64/bin", &name)) {
+        if (!has_prefix(rel, "/pressure-vessel/bin", &name)) return result;
+        architecture = "/pressure-vessel";
+    }
+    if (!*name || strchr(name + 1, '/') ||
+        strncmp(target, target_prefix, sizeof(target_prefix) - 1) != 0) return result;
+    const char *command = target + sizeof(target_prefix) - 1;
+    if (!*command || strchr(command, '/') || strcmp(command, ".") == 0 || strcmp(command, "..") == 0)
+        return result;
+
+    char source[PATH_MAX];
+    if (snprintf(source, sizeof(source), "%.*s%s/%s", depot_root_len, dest, architecture, target + 3) >= sizeof(source)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return copy_regular_file_atomic(source, dest);
+}
+
 int symlink(const char *target, const char *linkpath) {
     RESOLVE(real_symlink, int (*)(const char *, const char *), "symlink");
     char b1[PATH_MAX], b2[PATH_MAX];
-    return real_symlink(translate_path(target, b1, sizeof(b1)), translate_path(linkpath, b2, sizeof(b2)));
+    const char *dest = translate_path(linkpath, b2, sizeof(b2));
+    const char *src = translate_path(target, b1, sizeof(b1));
+    if (is_cef_singleton_path(dest)) return write_cef_singleton(dest, src);
+    int result = real_symlink(src, dest);
+    return copy_pressure_vessel_command(result, src, dest);
 }
 
 int symlinkat(const char *target, int newdirfd, const char *linkpath) {
     RESOLVE(real_symlinkat, int (*)(const char *, int, const char *), "symlinkat");
     char b1[PATH_MAX], b2[PATH_MAX];
-    return real_symlinkat(translate_path(target, b1, sizeof(b1)), newdirfd, translate_path(linkpath, b2, sizeof(b2)));
+    const char *dest = translate_path(linkpath, b2, sizeof(b2));
+    const char *src = translate_path(target, b1, sizeof(b1));
+    if (is_cef_singleton_path(dest)) return write_cef_singleton(dest, src);
+    int result = real_symlinkat(src, newdirfd, dest);
+    return copy_pressure_vessel_command(result, src, dest);
 }
 
 static int is_proc_self_exe(const char *path) {
@@ -852,7 +1052,12 @@ ssize_t readlink(const char *path, char *out, size_t bufsiz) {
     }
     RESOLVE(real_readlink, ssize_t (*)(const char *, char *, size_t), "readlink");
     char buf[PATH_MAX];
-    return real_readlink(translate_path(path, buf, sizeof(buf)), out, bufsiz);
+    const char *resolved = translate_path(path, buf, sizeof(buf));
+    if (bufsiz && is_cef_singleton_path(resolved)) {
+        ssize_t size = read_cef_singleton(AT_FDCWD, resolved, out, bufsiz);
+        if (size >= 0) return size;
+    }
+    return real_readlink(resolved, out, bufsiz);
 }
 
 ssize_t readlinkat(int dirfd, const char *path, char *out, size_t bufsiz) {
@@ -867,7 +1072,12 @@ ssize_t readlinkat(int dirfd, const char *path, char *out, size_t bufsiz) {
     }
     RESOLVE(real_readlinkat, ssize_t (*)(int, const char *, char *, size_t), "readlinkat");
     char buf[PATH_MAX];
-    return real_readlinkat(dirfd, translate_path(path, buf, sizeof(buf)), out, bufsiz);
+    const char *resolved = translate_path(path, buf, sizeof(buf));
+    if (bufsiz && is_cef_singleton_path(resolved)) {
+        ssize_t size = read_cef_singleton(dirfd, resolved, out, bufsiz);
+        if (size >= 0) return size;
+    }
+    return real_readlinkat(dirfd, resolved, out, bufsiz);
 }
 
 int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
@@ -1026,7 +1236,13 @@ int scandir(const char *dirp, struct dirent ***namelist,
 int mkfifo(const char *pathname, mode_t mode) {
     RESOLVE(real_mkfifo, int (*)(const char *, mode_t), "mkfifo");
     char buf[PATH_MAX];
-    return real_mkfifo(translate_path(pathname, buf, sizeof(buf)), mode);
+    int result = real_mkfifo(translate_path(pathname, buf, sizeof(buf)), mode);
+    if (result < 0) {
+        int error = errno;
+        trace_log("[MKFIFO] pid=%d path=%s errno=%d\n", (int)getpid(), pathname, error);
+        errno = error;
+    }
+    return result;
 }
 
 int mkfifoat(int dirfd, const char *pathname, mode_t mode) {
@@ -1073,21 +1289,33 @@ static const struct sockaddr *translate_sockaddr_un(const struct sockaddr *addr,
                                                     struct sockaddr_un *out, socklen_t *outlen) {
     if (!addr || addr->sa_family != AF_UNIX || addrlen <= sizeof(sa_family_t)) return addr;
     const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
-    if (un->sun_path[0] != '/') return addr;
     char sp[sizeof(un->sun_path)];
     size_t max_in = addrlen - offsetof(struct sockaddr_un, sun_path);
+    int abstract = un->sun_path[0] == '\0';
+    if (abstract) {
+        const char *isolate = getenv("OHOS_X11_ISOLATE");
+        const char prefix[] = "/tmp/.X11-unix/";
+        if (!isolate || strcmp(isolate, "1") != 0 || max_in < sizeof(prefix) ||
+            memcmp(un->sun_path + 1, prefix, sizeof(prefix) - 1) != 0) return addr;
+        --max_in;
+    } else if (un->sun_path[0] != '/') {
+        return addr;
+    }
     if (max_in >= sizeof(sp)) max_in = sizeof(sp) - 1;
-    memcpy(sp, un->sun_path, max_in);
+    memcpy(sp, un->sun_path + abstract, max_in);
     sp[max_in] = '\0';
 
     char tbuf[PATH_MAX];
     const char *tp = translate_path(sp, tbuf, sizeof(tbuf));
     if (tp == sp) return addr;
     size_t tlen = strlen(tp);
-    if (tlen >= sizeof(out->sun_path)) return addr;
+    if (tlen + abstract >= sizeof(out->sun_path)) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
     memset(out, 0, sizeof(*out));
     out->sun_family = AF_UNIX;
-    memcpy(out->sun_path, tp, tlen + 1);
+    memcpy(out->sun_path + abstract, tp, tlen + !abstract);
     *outlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + tlen + 1);
     return (const struct sockaddr *)out;
 }
@@ -1139,6 +1367,15 @@ static unsigned ohos_peer_port(int fd) {
     return ohos_addr_port((struct sockaddr *)&ps, plen);
 }
 
+static int broker_process_id(const char *key, int fallback) {
+    if (!getenv("OHOS_EXEC_BROKER")) return fallback;
+    const char *id = getenv(key);
+    if (!id) return fallback;
+    char *end;
+    long value = strtol(id, &end, 10);
+    return !*end && value > 0 && value <= INT_MAX ? (int)value : fallback;
+}
+
 static void ohos_record_port(int fd, unsigned peer) {
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
@@ -1157,9 +1394,11 @@ static void ohos_record_port(int fd, unsigned peer) {
     const char *ndir = ohos_net_dir();
     if (snprintf(path, sizeof(path), "%s/p%u", ndir, port) >= (int)sizeof(path)) return;
     if (snprintf(staged, sizeof(staged), "%s.tmp.%d.%d", path, (int)getpid(), fd) >= (int)sizeof(staged)) return;
-    int n = snprintf(line, sizeof(line), "%d %d %d %u %d %llu %d\n",
-                     (int)getpid(), (int)getppid(), (int)getuid(), peer, fd,
-                     (unsigned long long)st.st_ino, family);
+    int parent = broker_process_id("HD_EXEC_PARENT_PID", getppid());
+    int visible_pid = broker_process_id("HD_EXEC_PROXY_PID", getpid());
+    int n = snprintf(line, sizeof(line), "%d %d %d %u %d %llu %d %d\n",
+                     (int)getpid(), parent, (int)getuid(), peer, fd,
+                     (unsigned long long)st.st_ino, family, visible_pid);
     int out = real_open(staged, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out >= 0) {
         int ok = (write(out, line, (size_t)n) == n);
@@ -1194,6 +1433,7 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     struct sockaddr_un un;
     socklen_t newlen = addrlen;
     const struct sockaddr *ta = translate_sockaddr_un(addr, addrlen, &un, &newlen);
+    if (addr && !ta) return -1;
     int r = real_bind(sockfd, ta, newlen);
     if (r == 0 && ta && ta->sa_family != AF_UNIX) ohos_record_port(sockfd, 0);
     return r;
@@ -1212,6 +1452,7 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     struct sockaddr_un un;
     socklen_t newlen = addrlen;
     const struct sockaddr *ta = translate_sockaddr_un(addr, addrlen, &un, &newlen);
+    if (addr && !ta) return -1;
     unsigned peer = 0;
     if (ta && ta->sa_family != AF_UNIX && ohos_loopback_family(ta, newlen)) {
         ohos_bind_before_loopback_connect(sockfd, ta, newlen);
@@ -1336,16 +1577,18 @@ static char *const *build_env_with_defaults(char *const envp[], int add_kopper, 
     static const char *const keep_keys[] = {
         "LD_PRELOAD=", "GLIBC_TUNABLES=", "DD_SYSV_DIR=",
         "OHOS_STEAM_TMP=", "OHOS_STEAM_SYSROOT=", "OHOS_GLIBC_LD=",
-        "OHOS_PRELOAD_SO=", "OHOS_LIBRARY_PATH=", "TMPDIR="
+        "OHOS_PRELOAD_SO=", "OHOS_LIBRARY_PATH=", "TMPDIR=",
+        "OHOS_EXEC_BROKER=", "OHOS_SPAWN_LOG=", "OHOS_STEAM_DATA_DIR=", "OHOS_X11_ISOLATE="
     };
+    enum { key_count = sizeof(keep_keys) / sizeof(keep_keys[0]) };
     int count = 0;
     while (envp && envp[count]) count++;
-    int max_out = count + 16;
+    int max_out = count + key_count + 4;
     char **out = calloc((size_t)max_out, sizeof(char *));
     if (!out) return envp;
     int n = 0;
     int has_kopper = 0;
-    int seen_key[9] = {0};
+    int seen_key[key_count] = {0};
     for (int i = 0; i < count; i++) {
         if (main_exe && strncmp(envp[i], "OHOS_MAIN_EXE=", 14) == 0) continue;
         if (strip_for_musl &&
@@ -1355,7 +1598,7 @@ static char *const *build_env_with_defaults(char *const envp[], int add_kopper, 
             continue;
         }
         if (strncmp(envp[i], "LIBGL_KOPPER_DISABLE=", 21) == 0) has_kopper = 1;
-        for (int k = 0; k < 9; k++) {
+        for (int k = 0; k < key_count; k++) {
             if (strncmp(envp[i], keep_keys[k], strlen(keep_keys[k])) == 0) seen_key[k] = 1;
         }
         out[n++] = envp[i];
@@ -1370,7 +1613,7 @@ static char *const *build_env_with_defaults(char *const envp[], int add_kopper, 
     if (add_kopper && !has_kopper) {
         out[n++] = "LIBGL_KOPPER_DISABLE=true";
     }
-    for (int k = 0; k < 9; k++) {
+    for (int k = 0; k < key_count; k++) {
         if (strip_for_musl && k == 0) continue; /* never propagate glibc LD_PRELOAD into OHOS musl binaries */
         if (!seen_key[k]) {
             size_t kl = strlen(keep_keys[k]) - 1;
@@ -1391,33 +1634,40 @@ static char *const *build_env_with_defaults(char *const envp[], int add_kopper, 
     return out;
 }
 
-static char *format_lsof_printf_cmd(const char *tcp_spec, unsigned port) {
-    if (port == 0) return NULL;
+struct loopback_record {
+    int pid, ppid, uid, fd, family, visible_pid;
+    unsigned peer;
+    unsigned long long inode;
+};
+
+static int read_loopback_record(unsigned port, struct loopback_record *record) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/p%u", ohos_net_dir(), port);
     RESOLVE(real_fopen, FILE *(*)(const char *, const char *), "fopen");
     FILE *f = real_fopen ? real_fopen(path, "r") : NULL;
-    if (!f) {
-        return strdup("false");
-    }
-    int pid = 0, ppid = 0, uid = 0, fd = 0, family = AF_INET;
-    unsigned peer = 0;
-    unsigned long long ino = 0;
-    int got = fscanf(f, "%d %d %d %u %d %llu %d", &pid, &ppid, &uid, &peer, &fd, &ino, &family);
+    if (!f) return 0;
+    record->family = AF_INET;
+    int got = fscanf(f, "%d %d %d %u %d %llu %d %d", &record->pid, &record->ppid, &record->uid,
+                     &record->peer, &record->fd, &record->inode, &record->family, &record->visible_pid);
     fclose(f);
-    if (got < 4 || pid <= 0) {
-        return strdup("false");
-    }
-    int is_v6 = (tcp_spec && strchr(tcp_spec, '[') != NULL) || (family == AF_INET6 && (!tcp_spec || !strstr(tcp_spec, "127.0.0.1")));
+    return got >= 4 && record->pid > 0;
+}
+
+static char *format_lsof_printf_cmd(const char *tcp_spec, unsigned port) {
+    if (port == 0) return NULL;
+    struct loopback_record record = {0};
+    if (!read_loopback_record(port, &record)) return strdup("false");
+    int is_v6 = (tcp_spec && strchr(tcp_spec, '[') != NULL) ||
+                (record.family == AF_INET6 && (!tcp_spec || !strstr(tcp_spec, "127.0.0.1")));
     const char *host = is_v6 ? "[::1]" : "127.0.0.1";
     char *out = malloc(256);
     if (!out) return NULL;
-    if (peer > 0) {
+    if (record.peer > 0) {
         snprintf(out, 256, "printf 'p%d\\nR%d\\nu%d\\nn%s:%u->%s:%u\\n'",
-                 pid, ppid, uid, host, port, host, peer);
+                 record.pid, record.ppid, record.uid, host, port, host, record.peer);
     } else {
         snprintf(out, 256, "printf 'p%d\\nR%d\\nu%d\\nn%s:%u\\n'",
-                 pid, ppid, uid, host, port);
+                 record.pid, record.ppid, record.uid, host, port);
     }
     trace_log("[LSOF] pid=%d port=%u -> %s\n", (int)getpid(), port, out);
     return out;
@@ -1533,9 +1783,100 @@ static char *rewrite_shell_cmd(const char *cmd) {
     return NULL;
 }
 
-static void prepare_exec(const char *orig_path, char *const orig_argv[], char *const orig_envp[],
+#ifdef HD_HAP_BROKER
+// Accept the quoted argument lists used by Xwayland's xkbcomp command and
+// Steam's helper script. Shell operators and substitutions stay with the
+// existing shell path instead of being interpreted by this parser.
+static char **broker_shell_args(const char *command) {
+    if (!command) return NULL;
+    command += strspn(command, " \t");
+    if (strncmp(command, "exec", 4) == 0 && (command[4] == ' ' || command[4] == '\t'))
+        command += 5;
+    size_t length = strlen(command);
+    if (length > 65536) return NULL;
+    char **argv = calloc(length / 2 + 2, sizeof(char *));
+    char *words = malloc(length + 1);
+    if (!argv || !words) goto reject;
+    size_t argc = 0;
+    char *out = words;
+    const char *p = command;
+    while (*p) {
+        p += strspn(p, " \t");
+        if (!*p) break;
+        argv[argc++] = out;
+        char quote = 0;
+        while (*p && (quote || (*p != ' ' && *p != '\t'))) {
+            char c = *p++;
+            if ((!quote && (c == '\'' || c == '"')) || quote == c) {
+                quote = quote ? 0 : c;
+            } else if (c == '\\' && quote != '\'') {
+                if (!*p) goto reject;
+                *out++ = *p++;
+            } else {
+                if ((quote != '\'' && (c == '$' || c == '`')) ||
+                    (!quote && strchr("|&;<>\n*?[()", c))) goto reject;
+                *out++ = c;
+            }
+        }
+        if (quote) goto reject;
+        *out++ = '\0';
+    }
+    // Strip SteamOS Linux launch shells (steam-launch-wrapper --, reaper ... --)
+    // because HAP's broker owns native child process lifecycle and reaping.
+    size_t start = 0;
+    while (start < argc) {
+        if (strcmp(argv[start], "steam-launch-wrapper") == 0 ||
+            ends_with(argv[start], "/steam-launch-wrapper") ||
+            strcmp(argv[start], "reaper") == 0 ||
+            ends_with(argv[start], "/reaper")) {
+            size_t sep = start + 1;
+            while (sep < argc && strcmp(argv[sep], "--") != 0) sep++;
+            if (sep + 1 < argc) {
+                start = sep + 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if (start > 0 && start < argc) {
+        ptrdiff_t delta = argv[start] - words;
+        size_t keep = (size_t)(out - argv[start]);
+        memmove(words, argv[start], keep);
+        for (size_t i = 0; i < argc - start; ++i) {
+            argv[i] = argv[start + i] - delta;
+        }
+        argv[argc - start] = NULL;
+        argc -= start;
+    }
+    if (argc) {
+        if (strcmp(argv[0], "/usr/bin/xkbcomp") == 0) return argv;
+        if (strstr(argv[0], "/steamrtarm64/") &&
+            (ends_with(argv[0], "/steamwebhelper.sh") || ends_with(argv[0], "/steamwebhelper") ||
+             ends_with(argv[0], "/steamsysinfo") || ends_with(argv[0], "/gldriverquery") ||
+             ends_with(argv[0], "/vulkandriverquery"))) return argv;
+        if (strstr(argv[0], "/compatibilitytools.d/harmonydeck_proton/") &&
+            ends_with(argv[0], "/proton")) return argv;
+    }
+reject:
+    free(words);
+    free(argv);
+    return NULL;
+}
+#endif
+
+static int prepare_exec(const char *orig_path, char *const orig_argv[], char *const orig_envp[],
                          const char **out_exec_path, char *const **out_argv, char *const **out_envp,
                          char *resolved_buf, size_t resolved_sz) {
+#ifdef HD_HAP_BROKER
+    if (getenv("OHOS_EXEC_BROKER") && strcmp(orig_path, "/bin/sh") == 0 && orig_argv && orig_argv[0] &&
+        orig_argv[1] && strcmp(orig_argv[1], "-c") == 0) {
+        char **shell = broker_shell_args(orig_argv[2]);
+        if (shell) {
+            orig_path = shell[0];
+            orig_argv = shell;
+        }
+    }
+#endif
     if (is_proc_self_exe(orig_path)) {
         const char *main_exe = getenv("OHOS_MAIN_EXE");
         if (main_exe && *main_exe) orig_path = main_exe;
@@ -1565,7 +1906,7 @@ static void prepare_exec(const char *orig_path, char *const orig_argv[], char *c
                 *out_exec_path = "/bin/sh";
                 *out_argv = sh_argv;
                 *out_envp = build_env_with_defaults(orig_envp, 0, NULL, 1);
-                return;
+                return 0;
             }
             free(lsof_sh);
         }
@@ -1623,6 +1964,17 @@ static void prepare_exec(const char *orig_path, char *const orig_argv[], char *c
         }
     }
 
+#ifdef HD_HAP_BROKER
+    if (getenv("OHOS_EXEC_BROKER") &&
+        strstr(resolved_buf, "/compatibilitytools.d/harmonydeck_proton/") &&
+        ends_with(resolved_buf, "/proton")) {
+        *out_exec_path = resolved_buf;
+        *out_argv = argv_use;
+        *out_envp = orig_envp;
+        return 2;
+    }
+#endif
+
     int is_arm64_glibc = 0, is_bash_script = 0;
     inspect_target(resolved_buf, &is_arm64_glibc, &is_bash_script);
 
@@ -1652,7 +2004,7 @@ static void prepare_exec(const char *orig_path, char *const orig_argv[], char *c
             *out_exec_path = ld_so;
             *out_argv = wrapped;
             *out_envp = env_use;
-            return;
+            return 1;
         }
     }
 
@@ -1668,45 +2020,150 @@ static void prepare_exec(const char *orig_path, char *const orig_argv[], char *c
             *out_exec_path = "/bin/sh";
             *out_argv = sh_argv;
             *out_envp = build_env_with_defaults(orig_envp, add_kopper, NULL, 1);
-            return;
+            return 0;
         }
     }
 
     *out_exec_path = resolved_buf;
     *out_argv = argv_use;
     *out_envp = build_env_with_defaults(orig_envp, add_kopper, NULL, 1);
+    return 0;
 }
 
-int execve(const char *path, char *const argv[], char *const envp[]) {
+static void write_spawn_field(FILE *out, const char *value) {
+    fputc('"', out);
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        if (*p < 0x20 || *p >= 0x7f) {
+            fprintf(out, "\\x%02x", *p);
+        } else {
+            if (*p == '"' || *p == '\\') fputc('\\', out);
+            fputc(*p, out);
+        }
+    }
+    fputc('"', out);
+}
+
+// Record the original request before path lookup, rewriting, or libc's
+// internal spawn calls. Assemble the record before appending it in one write.
+static void log_spawn(const char *api, const char *path, char *const argv[]) {
+    const char *log = getenv("OHOS_SPAWN_LOG");
+    if (!log || !*log) return;
+    const int saved_errno = errno;
+    char *line = NULL;
+    size_t length = 0;
+    FILE *out = open_memstream(&line, &length);
+    if (out) {
+        fprintf(out, "pid=%d api=%s path=", (int)getpid(), api);
+        write_spawn_field(out, path);
+        fputs(" argv=[", out);
+        for (size_t i = 0; argv && argv[i]; i++) {
+            if (i) fputs(", ", out);
+            write_spawn_field(out, argv[i]);
+        }
+        fputs("]\n", out);
+        if (fclose(out) == 0) {
+            RESOLVE(real_open, int (*)(const char *, int, ...), "open");
+            int fd = real_open(log, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                ssize_t count;
+                do {
+                    count = write(fd, line, length);
+                } while (count < 0 && errno == EINTR);
+                close(fd);
+            }
+        }
+        free(line);
+    }
+    errno = saved_errno;
+}
+
+static int exec_prepared(const char *path, char *const argv[], char *const envp[], int notify_fd) {
     RESOLVE(real_execve, int (*)(const char *, char *const[], char *const[]), "execve");
     const char *exec_path = NULL;
     char *const *exec_argv = NULL;
     char *const *exec_envp = NULL;
     char resolved[PATH_MAX];
-    prepare_exec(path, argv, envp, &exec_path, &exec_argv, &exec_envp, resolved, sizeof(resolved));
+    int mode = prepare_exec(path, argv, envp, &exec_path, &exec_argv, &exec_envp, resolved, sizeof(resolved));
+#ifdef HD_HAP_BROKER
+    const char *broker = getenv("OHOS_EXEC_BROKER");
+    if (broker && *broker) {
+        if (mode == 0 || getpid() == guest_pid) {
+            struct stat st;
+            if (stat(resolved, &st) == 0) errno = ENOTSUP;
+            trace_log("[EXEC_BROKER_REJECT] pid=%d path=%s errno=%d\n", (int)getpid(), path, errno);
+            return -1;
+        }
+        int result = (mode == 2)
+            ? hd_proton_via_broker(broker, exec_argv, exec_envp, notify_fd)
+            : hd_exec_via_broker(broker, exec_argv, exec_envp, notify_fd);
+        int error = errno;
+        trace_log("[EXEC_BROKER_FAILED] pid=%d mode=%d path=%s errno=%d\n", (int)getpid(), mode, path, error);
+        errno = error;
+        return result;
+    }
+#else
+    (void)notify_fd;
+    (void)mode;
+#endif
     trace_log("[EXECVE] pid=%d path=%s -> %s argv0=%s argv1=%s argv2=%s\n",
               (int)getpid(), path, exec_path,
               (exec_argv && exec_argv[0]) ? exec_argv[0] : "(null)",
               (exec_argv && exec_argv[0] && exec_argv[1]) ? exec_argv[1] : "",
               (exec_argv && exec_argv[0] && exec_argv[1] && exec_argv[2]) ? exec_argv[2] : "");
-    return real_execve(exec_path, exec_argv, exec_envp);
+    int result = real_execve(exec_path, exec_argv, exec_envp);
+    int error = errno;
+    trace_log("[EXECVE_FAILED] pid=%d errno=%d\n", (int)getpid(), error);
+    errno = error;
+    return result;
+}
+
+static int exec_direct(const char *path, char *const argv[], char *const envp[]) {
+    return exec_prepared(path, argv, envp, -1);
+}
+
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    log_spawn("execve", path, argv);
+    return exec_direct(path, argv, envp);
 }
 
 int execv(const char *path, char *const argv[]) {
-    return execve(path, argv, environ);
+    log_spawn("execv", path, argv);
+    return exec_direct(path, argv, environ);
 }
 
-int execvpe(const char *file, char *const argv[], char *const envp[]) {
+static int exec_search(const char *file, char *const argv[], char *const envp[]) {
     char found[PATH_MAX];
     if (!lookup_in_path(file, found, sizeof(found))) {
         errno = ENOENT;
         return -1;
     }
-    return execve(found, argv, envp);
+    return exec_direct(found, argv, envp);
+}
+
+int execvpe(const char *file, char *const argv[], char *const envp[]) {
+    log_spawn("execvpe", file, argv);
+    return exec_search(file, argv, envp);
 }
 
 int execvp(const char *file, char *const argv[]) {
-    return execvpe(file, argv, environ);
+    log_spawn("execvp", file, argv);
+    return exec_search(file, argv, environ);
+}
+
+int execveat(int dirfd, const char *path, char *const argv[], char *const envp[], int flags) {
+    static int (*real_execveat)(int, const char *, char *const[], char *const[], int);
+    log_spawn("execveat", path, argv);
+    RESOLVE(real_execveat, int (*)(int, const char *, char *const[], char *const[], int), "execveat");
+    return real_execveat(dirfd, path, argv, envp, flags);
+}
+
+int fexecve(int fd, char *const argv[], char *const envp[]) {
+    static int (*real_fexecve)(int, char *const[], char *const[]);
+    char path[sizeof("/proc/self/fd/-2147483648")];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    log_spawn("fexecve", path, argv);
+    RESOLVE(real_fexecve, int (*)(int, char *const[], char *const[]), "fexecve");
+    return real_fexecve(fd, argv, envp);
 }
 
 int execl(const char *path, const char *arg, ...) {
@@ -1721,7 +2178,8 @@ int execl(const char *path, const char *arg, ...) {
     va_start(ap, arg);
     for (int i = 1; i <= argc; i++) argv[i] = va_arg(ap, char *);
     va_end(ap);
-    int r = execve(path, argv, environ);
+    log_spawn("execl", path, argv);
+    int r = exec_direct(path, argv, environ);
     free(argv);
     return r;
 }
@@ -1738,7 +2196,8 @@ int execlp(const char *file, const char *arg, ...) {
     va_start(ap, arg);
     for (int i = 1; i <= argc; i++) argv[i] = va_arg(ap, char *);
     va_end(ap);
-    int r = execvp(file, argv);
+    log_spawn("execlp", file, argv);
+    int r = exec_search(file, argv, environ);
     free(argv);
     return r;
 }
@@ -1756,15 +2215,141 @@ int execle(const char *path, const char *arg, ...) {
     va_start(ap, arg);
     for (int i = 1; i <= argc; i++) argv[i] = va_arg(ap, char *);
     va_end(ap);
-    int r = execve(path, argv, envp);
+    log_spawn("execle", path, argv);
+    int r = exec_direct(path, argv, envp);
     free(argv);
     return r;
 }
 
-int posix_spawn(pid_t *pid, const char *path,
-                const posix_spawn_file_actions_t *file_actions,
-                const posix_spawnattr_t *attrp,
-                char *const argv[], char *const envp[]) {
+#ifdef HD_HAP_BROKER
+// Layout of the actions used by the packaged glibc 2.39. The public object
+// exposes its array pointer and count, but only libc defines the element type.
+struct __spawn_action {
+    enum { ACTION_CLOSE, ACTION_DUP, ACTION_OPEN, ACTION_CHDIR, ACTION_FCHDIR,
+           ACTION_CLOSEFROM, ACTION_TCSETPGRP } op;
+    union {
+        int fd;
+        struct { int oldfd, newfd; } duplicate;
+        struct { int fd; const char *path; int flags; mode_t mode; } open;
+        const char *directory;
+    } data;
+};
+
+static int apply_broker_spawn_actions(const posix_spawn_file_actions_t *actions, int notify) {
+    if (!actions) return 0;
+    for (int i = 0; i < actions->__used; ++i) {
+        const struct __spawn_action *action = &actions->__actions[i];
+        int fd = action->data.fd;
+        switch (action->op) {
+            case ACTION_CLOSE:
+                if (close(fd) < 0 && errno != EBADF) return errno;
+                break;
+            case ACTION_DUP:
+                if (fd == action->data.duplicate.newfd) {
+                    int flags = fcntl(fd, F_GETFD);
+                    if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0) return errno;
+                } else if (dup2(fd, action->data.duplicate.newfd) < 0) return errno;
+                break;
+            case ACTION_OPEN: {
+                close(fd);
+                int opened = open(action->data.open.path, action->data.open.flags, action->data.open.mode);
+                if (opened < 0) return errno;
+                if (opened != fd) {
+                    int result = dup2(opened, fd);
+                    int error = errno;
+                    close(opened);
+                    if (result < 0) return error;
+                }
+                break;
+            }
+            case ACTION_CHDIR:
+                if (chdir(action->data.directory) < 0) return errno;
+                break;
+            case ACTION_FCHDIR:
+                if (fchdir(fd) < 0) return errno;
+                break;
+            case ACTION_CLOSEFROM: {
+                DIR *directory = opendir("/proc/self/fd");
+                if (!directory) return errno;
+                struct dirent *entry;
+                while ((entry = readdir(directory))) {
+                    char *end;
+                    long current = strtol(entry->d_name, &end, 10);
+                    if (!*end && current >= fd && current != notify && current != dirfd(directory)) close(current);
+                }
+                closedir(directory);
+                break;
+            }
+            default:
+                return ENOTSUP;
+        }
+    }
+    return 0;
+}
+
+static int spawn_via_fork(pid_t *pid, const char *program, int search,
+                          const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes,
+                          char *const argv[], char *const env[]) {
+    if (attributes) {
+        short flags;
+        int error = posix_spawnattr_getflags(attributes, &flags);
+        if (error) return error;
+        if (flags & ~POSIX_SPAWN_USEVFORK) return ENOTSUP;
+    }
+    int minimum = STDERR_FILENO + 1;
+    for (int i = 0; actions && i < actions->__used; ++i) {
+        const struct __spawn_action *action = &actions->__actions[i];
+        if (action->op == ACTION_CHDIR || action->op == ACTION_CLOSEFROM) continue;
+        int fd = action->data.fd;
+        if (action->op == ACTION_DUP && action->data.duplicate.newfd > fd) fd = action->data.duplicate.newfd;
+        if (fd == INT_MAX) return EBADF;
+        if (fd >= minimum) minimum = fd + 1;
+    }
+    int channel[2];
+    if (pipe2(channel, O_CLOEXEC) < 0) return errno;
+    int notify = fcntl(channel[1], F_DUPFD_CLOEXEC, minimum);
+    int error = errno;
+    close(channel[1]);
+    if (notify < 0) {
+        close(channel[0]);
+        return error;
+    }
+    pid_t forked = fork();
+    if (!forked) {
+        close(channel[0]);
+        error = apply_broker_spawn_actions(actions, notify);
+        char resolved[PATH_MAX];
+        if (!error && search && !lookup_in_path(program, resolved, sizeof(resolved))) error = ENOENT;
+        if (!error) {
+            exec_prepared(search ? resolved : program, argv, env, notify);
+            error = errno;
+        }
+        (void)write(notify, &error, sizeof(error));
+        _exit(127);
+    }
+    error = errno;
+    close(notify);
+    if (forked < 0) {
+        close(channel[0]);
+        return error;
+    }
+    ssize_t n;
+    do n = read(channel[0], &error, sizeof(error)); while (n < 0 && errno == EINTR);
+    close(channel[0]);
+    if (n != sizeof(error)) error = EIO;
+    if (error) {
+        while (waitpid(forked, NULL, 0) < 0 && errno == EINTR) {}
+    } else if (pid) {
+        *pid = forked;
+    }
+    return error;
+}
+#endif
+
+static int spawn_direct(pid_t *pid, const char *path,
+                        const posix_spawn_file_actions_t *file_actions,
+                        const posix_spawnattr_t *attrp,
+                        char *const argv[], char *const envp[]) {
     RESOLVE(real_posix_spawn,
             int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *,
                     const posix_spawnattr_t *, char *const[], char *const[]),
@@ -1777,18 +2362,191 @@ int posix_spawn(pid_t *pid, const char *path,
     return real_posix_spawn(pid, exec_path, file_actions, attrp, exec_argv, exec_envp);
 }
 
+int posix_spawn(pid_t *pid, const char *path,
+                const posix_spawn_file_actions_t *file_actions,
+                const posix_spawnattr_t *attrp,
+                char *const argv[], char *const envp[]) {
+    log_spawn("posix_spawn", path, argv);
+#ifdef HD_HAP_BROKER
+    const char *broker = getenv("OHOS_EXEC_BROKER");
+    if (broker && *broker) return spawn_via_fork(pid, path, 0, file_actions, attrp, argv, envp);
+#endif
+    return spawn_direct(pid, path, file_actions, attrp, argv, envp);
+}
+
 int posix_spawnp(pid_t *pid, const char *file,
                  const posix_spawn_file_actions_t *file_actions,
                  const posix_spawnattr_t *attrp,
                  char *const argv[], char *const envp[]) {
+    log_spawn("posix_spawnp", file, argv);
+#ifdef HD_HAP_BROKER
+    const char *broker = getenv("OHOS_EXEC_BROKER");
+    if (broker && *broker) return spawn_via_fork(pid, file, 1, file_actions, attrp, argv, envp);
+#endif
     char found[PATH_MAX];
     if (!lookup_in_path(file, found, sizeof(found))) {
         return ENOENT;
     }
-    return posix_spawn(pid, found, file_actions, attrp, argv, envp);
+    return spawn_direct(pid, found, file_actions, attrp, argv, envp);
 }
 
+static void log_shell_request(const char *api, const char *command) {
+    char *const argv[] = {"sh", "-c", "--", (char *)command, NULL};
+    log_spawn(api, "/bin/sh", argv);
+}
+
+#ifdef HD_HAP_BROKER
+struct broker_pipe {
+    FILE *stream;
+    pid_t pid;
+    int status;
+    struct broker_pipe *next;
+};
+
+static pthread_mutex_t pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct broker_pipe *broker_pipes;
+
+// Serve Steam's same-sandbox loopback socket query directly. The port, peer,
+// inode and uid come from the actual socket, as in the HiShell path above.
+static FILE *popen_loopback_query(const char *tcp, const char *type) {
+    if (type[0] != 'r' || (type[1] && strcmp(type + 1, "e") != 0)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    unsigned port = parse_lsof_port_arg(tcp, NULL);
+    struct loopback_record record = {0};
+    bool found = port && read_loopback_record(port, &record) && record.uid == (int)getuid() &&
+                 kill(record.pid, 0) == 0;
+    int visible_pid = record.visible_pid > 0 ? record.visible_pid : record.pid;
+    if (found && visible_pid != record.pid && kill(visible_pid, 0) != 0) found = false;
+    if (found) {
+        char fd_path[64];
+        struct stat st;
+        snprintf(fd_path, sizeof(fd_path), "/proc/%d/fd/%d", record.pid, record.fd);
+        if (stat(fd_path, &st) == 0 && (!S_ISSOCK(st.st_mode) || st.st_ino != record.inode)) found = false;
+    }
+    int fd = memfd_create("hd-loopback-query", type[1] == 'e' ? MFD_CLOEXEC : 0);
+    if (fd < 0) return NULL;
+    FILE *stream = fdopen(fd, "w+");
+    struct broker_pipe *result = stream ? calloc(1, sizeof(*result)) : NULL;
+    if (!result) {
+        int error = errno;
+        if (stream) fclose(stream); else close(fd);
+        errno = error;
+        return NULL;
+    }
+    if (found) {
+        const char *host = strchr(tcp, '[') ? "[::1]" : "127.0.0.1";
+        fprintf(stream, "p%d\nR%d\nu%d\nn%s:%u", visible_pid, record.ppid, record.uid, host, port);
+        if (record.peer) fprintf(stream, "->%s:%u", host, record.peer);
+        fputc('\n', stream);
+        trace_log("[LSOF] pid=%d port=%u owner=%d proxy=%d parent=%d peer=%u\n",
+                  getpid(), port, record.pid, visible_pid, record.ppid, record.peer);
+    }
+    rewind(stream);
+    result->stream = stream;
+    result->status = found ? 0 : (1 << 8);
+    pthread_mutex_lock(&pipe_lock);
+    result->next = broker_pipes;
+    broker_pipes = result;
+    pthread_mutex_unlock(&pipe_lock);
+    return stream;
+}
+
+static int wait_shell(pid_t pid) {
+    int status;
+    pid_t result;
+    do result = waitpid(pid, &status, 0); while (result < 0 && errno == EINTR);
+    return result < 0 ? -1 : status;
+}
+
+static FILE *broker_popen(char *const args[], const char *type) {
+    int reading = type[0] == 'r';
+    if ((!reading && type[0] != 'w') || (type[1] && strcmp(type + 1, "e") != 0)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) < 0) return NULL;
+    int child = ends[reading], parent = ends[!reading];
+    int stdio = reading ? STDOUT_FILENO : STDIN_FILENO;
+    FILE *stream = fdopen(parent, reading ? "r" : "w");
+    struct broker_pipe *pipe = stream ? malloc(sizeof(*pipe)) : NULL;
+    if (!pipe) {
+        int error = errno;
+        if (stream) fclose(stream); else close(parent);
+        close(child);
+        errno = error;
+        return NULL;
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    int error = posix_spawn_file_actions_addclose(&actions, parent);
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, child, stdio);
+    if (!error && child != stdio) error = posix_spawn_file_actions_addclose(&actions, child);
+    pthread_mutex_lock(&pipe_lock);
+    for (struct broker_pipe *previous = broker_pipes; previous && !error; previous = previous->next) {
+        int fd = fileno(previous->stream);
+        if (fd != stdio) error = posix_spawn_file_actions_addclose(&actions, fd);
+    }
+    if (!error) error = spawn_via_fork(&pipe->pid, args[0], 0, &actions, NULL, args, environ);
+    if (!error) {
+        if (!type[1]) fcntl(parent, F_SETFD, 0);
+        pipe->stream = stream;
+        pipe->next = broker_pipes;
+        broker_pipes = pipe;
+    }
+    pthread_mutex_unlock(&pipe_lock);
+    posix_spawn_file_actions_destroy(&actions);
+    close(child);
+    if (!error) return stream;
+    fclose(stream);
+    free(pipe);
+    errno = error;
+    return NULL;
+}
+
+int pclose(FILE *stream) {
+    pthread_mutex_lock(&pipe_lock);
+    struct broker_pipe **link = &broker_pipes;
+    while (*link && (*link)->stream != stream) link = &(*link)->next;
+    struct broker_pipe *pipe = *link;
+    if (pipe) *link = pipe->next;
+    pthread_mutex_unlock(&pipe_lock);
+    if (pipe) {
+        const pid_t pid = pipe->pid;
+        const int status = pipe->status;
+        free(pipe);
+        fclose(stream);
+        return pid > 0 ? wait_shell(pid) : status;
+    }
+    static int (*next_pclose)(FILE *);
+    RESOLVE(next_pclose, int (*)(FILE *), "pclose");
+    return next_pclose(stream);
+}
+#endif
+
 FILE *popen(const char *command, const char *type) {
+    log_shell_request("popen", command);
+#ifdef HD_HAP_BROKER
+    const char *broker = getenv("OHOS_EXEC_BROKER");
+    const char prefix[] = "/bin/lsof -P -F upnR -i ";
+    if (broker && *broker && command && strncmp(command, prefix, sizeof(prefix) - 1) == 0) {
+        const char *tcp = command + sizeof(prefix) - 1;
+        if (strncmp(tcp, "TCP@127.0.0.1:", 14) == 0 || strncmp(tcp, "TCP@[::1]:", 10) == 0)
+            return popen_loopback_query(tcp, type);
+    }
+    char **args = broker && *broker ? broker_shell_args(command) : NULL;
+    if (args) {
+        FILE *result = broker_popen(args, type);
+        int error = errno;
+        free(args[0]);
+        free(args);
+        errno = error;
+        return result;
+    }
+#endif
     RESOLVE(real_popen, FILE *(*)(const char *, const char *), "popen");
     char *rewritten = rewrite_shell_cmd(command);
     if (rewritten) {
@@ -1800,6 +2558,19 @@ FILE *popen(const char *command, const char *type) {
 }
 
 int system(const char *command) {
+    log_shell_request("system", command ? command : "exit 0");
+#ifdef HD_HAP_BROKER
+    char **args = getenv("OHOS_EXEC_BROKER") ? broker_shell_args(command) : NULL;
+    if (args) {
+        pid_t pid;
+        int error = spawn_via_fork(&pid, args[0], 0, NULL, NULL, args, environ);
+        free(args[0]);
+        free(args);
+        if (!error) return wait_shell(pid);
+        errno = error;
+        return -1;
+    }
+#endif
     RESOLVE(real_system, int (*)(const char *), "system");
     char *rewritten = rewrite_shell_cmd(command);
     if (rewritten) {

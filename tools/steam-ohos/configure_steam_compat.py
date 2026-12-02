@@ -79,7 +79,7 @@ def format_vdf(tokens: list[str]) -> str:
     return "".join(out)
 
 
-def set_default_compat_tool(config_vdf_path: str, tool_name: str = "harmonydeck_proton") -> None:
+def set_default_compat_tool(config_vdf_path: str, tool_name: str = "harmonydeck_proton", priority: str = "250") -> None:
     with open(config_vdf_path, "r", encoding="utf-8", errors="replace") as f:
         tokens = tokenize(f.read())
 
@@ -92,7 +92,7 @@ def set_default_compat_tool(config_vdf_path: str, tool_name: str = "harmonydeck_
     if rel_map is None:
         entry = [
             '"CompatToolMapping"', "{",
-            '"0"', "{", '"name"', f'"{tool_name}"', '"config"', '""', '"priority"', '"75"', "}",
+            '"0"', "{", '"name"', f'"{tool_name}"', '"config"', '""', '"priority"', f'"{priority}"', "}",
             "}",
         ]
         tokens[steam_end:steam_end] = entry
@@ -100,7 +100,7 @@ def set_default_compat_tool(config_vdf_path: str, tool_name: str = "harmonydeck_
         map_open = steam + 1 + rel_map
         map_end = block_end(tokens, map_open)
         rel_zero = find_block(tokens[map_open + 1 : map_end], ["0"])
-        zero_block = ['"0"', "{", '"name"', f'"{tool_name}"', '"config"', '""', '"priority"', '"75"', "}"]
+        zero_block = ['"0"', "{", '"name"', f'"{tool_name}"', '"config"', '""', '"priority"', f'"{priority}"', "}"]
         if rel_zero is None:
             tokens[map_end:map_end] = zero_block
         else:

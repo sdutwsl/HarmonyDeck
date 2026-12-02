@@ -61,3 +61,10 @@ __pycache__/
 probes/test_dl_load
 probes/test_mmap_exec
 probes/test_sigsys
+
+# Built arm64-v8a runtime libraries (rebuild via tools/build-fex-hap-libs.sh and tools/build-virgl-ohos.sh)
+app/entry/libs/arm64-v8a/libhd_fex.so
+app/entry/libs/arm64-v8a/libhd_fex_server.so
+app/entry/libs/arm64-v8a/libepoxy.so.0
+app/entry/libs/arm64-v8a/libvirglrenderer.so.1
+app/entry/libs/arm64-v8a/libwinehua_vtest_server.so
